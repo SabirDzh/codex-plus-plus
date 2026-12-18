@@ -5,7 +5,7 @@ import { pathToFileURL } from "node:url";
 import { getRawHeader } from "@electron/asar";
 import { NtExecutable, NtExecutableResource } from "resedit";
 
-export function updateIntegrity(executable, sourceHash, targetHash) {
+export function updateIntegrity(executable, sourceHash, targetHash, asset = "resources/app.asar") {
   const exe = NtExecutable.from(executable, { ignoreCert: true });
   const resources = NtExecutableResource.from(exe).entries.filter(
     (entry) => String(entry.type).toUpperCase() === "INTEGRITY" &&
@@ -16,7 +16,8 @@ export function updateIntegrity(executable, sourceHash, targetHash) {
   if (resources.length !== 1) throw new Error("Expected one Electron ASAR integrity resource");
   const original = Buffer.from(resources[0].bin);
   const entries = JSON.parse(original.toString("utf8"));
-  const matches = entries.filter((entry) => entry.file?.replaceAll("\\", "/") === "resources/app.asar");
+  const wanted = asset.replaceAll("\\", "/").toLowerCase();
+  const matches = entries.filter((entry) => entry.file?.replaceAll("\\", "/").toLowerCase() === wanted);
   if (matches.length !== 1 || matches[0].alg?.toLowerCase() !== "sha256") {
     throw new Error("Unrecognized Electron ASAR integrity metadata");
   }
@@ -58,6 +59,43 @@ export function updateWindowsIntegrity(exePath, sourceAsar, targetAsar) {
     }
   }
   return result.status;
+}
+
+export function updateWindowsIntegrityArchives(exePath, sourceDir, targetDir) {
+  const exe = fs.realpathSync(exePath);
+  const source = fs.realpathSync(sourceDir);
+  const target = fs.realpathSync(targetDir);
+  if (source === target ||
+      path.dirname(exe).toLowerCase() === path.dirname(source).toLowerCase()) {
+    throw new Error("Integrity updates require a separate writable application copy");
+  }
+  if (path.join(path.dirname(exe), "resources").toLowerCase() !== target.toLowerCase()) {
+    throw new Error("Target resources must belong to the executable copy");
+  }
+  const digest = (file) => crypto.createHash("sha256").update(getRawHeader(file).headerString).digest("hex");
+  const names = ["app.asar", "webview.asar"];
+  let buffer = fs.readFileSync(exe);
+  let changed = false;
+  for (const name of names) {
+    const from = path.join(source, name);
+    const to = path.join(target, name);
+    if (!fs.existsSync(from) || !fs.existsSync(to)) {
+      throw new Error("Missing ASAR for integrity update: " + name);
+    }
+    const result = updateIntegrity(buffer, digest(from), digest(to), "resources/" + name);
+    if (result.status === "updated") changed = true;
+    if (result.status !== "not embedded") buffer = result.buffer;
+  }
+  if (changed) {
+    const temp = `${exe}.integrity-${process.pid}.tmp`;
+    try {
+      fs.writeFileSync(temp, buffer, { flag: "wx" });
+      fs.renameSync(temp, exe);
+    } finally {
+      if (fs.existsSync(temp)) fs.unlinkSync(temp);
+    }
+  }
+  return changed ? "updated" : "unchanged";
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

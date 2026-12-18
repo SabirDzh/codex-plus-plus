@@ -11,24 +11,63 @@ import { readIntegrity } from './mac-integrity.mjs';
 import patches from './patches/index.mjs';
 import { hosted } from './owl-host.mjs';
 import { renderer } from './owl-renderer.mjs';
-const [srcApp, destApp] = process.argv.slice(2);
-const source = fs.realpathSync(path.join(srcApp, 'Contents', 'Resources'));
-const dest = fs.realpathSync(path.join(destApp, 'Contents', 'Resources'));
-const plist = path.join(dest, '..', 'Info.plist');
-if (source === dest || !fs.existsSync(path.join(dest, '..', 'MacOS', 'Codex++-bin')))
-  throw Error('A separate Codex++ bundle is required');
-const hashes = {
-  'app.asar': '5263f5ab0f2f08a8648e47b3b80adeada62d7718b75d894d4cca9b9044e5e86e',
-  'webview.asar': 'a2f3c118a012a47870f97351c6d2375cdceff0c477a45e439a3bca4814cb11e1',
-};
+import { updateWindowsIntegrityArchives } from './windows-integrity.mjs';
+const [srcApp, destApp] = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
+const windowsLayout =
+  fs.existsSync(path.join(srcApp, 'resources', 'app.asar')) &&
+  !fs.existsSync(path.join(srcApp, 'Contents', 'Resources', 'app.asar'));
+const resourceDir = (app) => windowsLayout ? path.join(app, 'resources') : path.join(app, 'Contents', 'Resources');
+const source = fs.realpathSync(resourceDir(srcApp));
+const dest = fs.realpathSync(resourceDir(destApp));
+const plist = windowsLayout ? null : path.join(dest, '..', 'Info.plist');
+if (source === dest || (windowsLayout
+  ? !fs.existsSync(path.join(destApp, 'ChatGPT.exe'))
+  : !fs.existsSync(path.join(dest, '..', 'MacOS', 'Codex++-bin'))))
+  throw Error('A separate Codex++ application is required');
 const hash = (data) => createHash('sha256').update(data).digest('hex');
 const digest = (file) => hash(getRawHeader(file).headerString);
-const metadata = readIntegrity(path.join(source, '..', 'Info.plist'));
+const metadata = windowsLayout ? null : readIntegrity(path.join(source, '..', 'Info.plist'));
+const packageVersion = JSON.parse(extractFile(path.join(source, 'app.asar'), 'package.json')).version;
+const profiles = windowsLayout ? {
+  '26.1215.22330': {
+    headerPicker: false,
+    hashes: {
+      'app.asar': '636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0',
+      'webview.asar': 'dc3edfb8de9da4f54f991f4b43f0a0fbb8e1b7eae78510e5c68de36f1269d4ce',
+    },
+  },
+  '26.1215.40051': {
+    headerPicker: false,
+    hashes: {
+      'app.asar': '51cab95d3b1654037425ff5e08daf706f14d0dfe9504f4f29581020720ae9615',
+      'webview.asar': 'e0f9cef95e44df62ee91c41cfe5b78b6fbd17ba1945da8918bcb6ea2b2276db9',
+    },
+  },
+} : {
+  '26.1209.41427': {
+    headerPicker: true,
+    hashes: {
+      'app.asar': '5263f5ab0f2f08a8648e47b3b80adeada62d7718b75d894d4cca9b9044e5e86e',
+      'webview.asar': 'a2f3c118a012a47870f97351c6d2375cdceff0c477a45e439a3bca4814cb11e1',
+    },
+  },
+  '26.1215.40051': {
+    headerPicker: false,
+    hashes: {
+      'app.asar': '0a3404124bb6202728d1d508b2042aea05cb0a9d7eca6c60627b1526ff243ced',
+      'webview.asar': '80c043c21c74dd954442a23e6904cdfd12b011bf4b3fa2e8641100b63fb097d2',
+    },
+  },
+};
+const profile = profiles[packageVersion];
+if (!profile) throw Error('Unexpected app version: ' + packageVersion);
+const hashes = profile.hashes;
 for (const [file, expected] of Object.entries(hashes)) {
   const src = path.join(source, file),
-    entry = metadata['Resources/' + file];
-  if (hash(fs.readFileSync(src)) !== expected || entry.algorithm !== 'SHA256' || digest(src) !== entry.hash)
-    throw Error('Expected official ChatGPT 26.1209.41427 (40556), mismatched ' + file);
+    entry = metadata?.['Resources/' + file];
+  if (hash(fs.readFileSync(src)) !== expected ||
+      (!windowsLayout && (entry.algorithm !== 'SHA256' || digest(src) !== entry.hash)))
+    throw Error('Expected official ChatGPT ' + packageVersion + ', mismatched ' + file);
 }
 const temp = fs.mkdtempSync(path.join(os.tmpdir(), 'codexpp-owl-'));
 try {
@@ -87,12 +126,15 @@ try {
             .replace(/^ +(?:activate|logoutPlan|logoutCommit):.*$/gm, '') +
           '\n}\n',
       );
-      patch(find('.vite/build', '.app.setPath("userData"'), (s) =>
-        s.replace(
-          /(\w+\.app\.setPath\("userData",\(0,\w+\.\w+\)\(\{appDataPath:\w+\.app\.getPath\("appData"\),buildFlavor:\w+,env:process\.env\}\)\))/,
-          '(process.argv.some(arg=>arg.startsWith("--user-data-dir="))||$1)',
-        ),
-      );
+      patch(find('.vite/build', '.app.setPath("userData"'), (s) => {
+        const patterns = [
+          /(\w+\.app\.setPath\("userData",\(0,\w+\.\w+\)\(\{appDataPath:\w+\.app\.getPath\("appData"\),buildFlavor:\w+,env:process\.env\}\)\))/g,
+          /(\w+\.app\.setPath\("userData",\w+\.\w+\(\{appDataPath:\w+\.app\.getPath\("appData"\),buildFlavor:\w+,env:process\.env\}\)\))/g,
+        ];
+        const matches = patterns.filter((pattern) => [...s.matchAll(pattern)].length === 1);
+        if (matches.length !== 1) throw Error('userData initialization contract changed');
+        return s.replace(matches[0], '(process.argv.some(arg=>arg.startsWith("--user-data-dir="))||$1)');
+      });
       const host = fs.readFileSync(path.join(root, build + 'app-server-host.js'), 'utf8');
       if (
         (
@@ -113,7 +155,7 @@ try {
             fs.readFileSync(path.join(root, folder, f)).includes('@container/app-shell-header-toolbar'),
         )
         .map((f) => folder + f);
-      renderer({ locate, patch, toolbars });
+      renderer({ locate, patch, toolbars, headerPicker: profile.headerPicker });
     }
     const { unpackedFiles, unpackedDirs } = collectSourceUnpackedSets(src);
     const tmp = dst + '.new';
@@ -123,17 +165,28 @@ try {
     fs.renameSync(tmp, dst);
     fs.rmSync(tmp + '.unpacked', { recursive: true, force: true });
     const value = digest(dst);
-    execFileSync('/usr/libexec/PlistBuddy', [
-      '-c',
-      'Set :ElectronAsarIntegrity:Resources/' + file + ':hash ' + value,
-      plist,
-    ]);
-    if (readIntegrity(plist)['Resources/' + file].hash !== value) throw Error('Failed to update ' + file);
+    if (!windowsLayout) {
+      execFileSync('/usr/libexec/PlistBuddy', [
+        '-c',
+        'Set :ElectronAsarIntegrity:Resources/' + file + ':hash ' + value,
+        plist,
+      ]);
+      if (readIntegrity(plist)['Resources/' + file].hash !== value) throw Error('Failed to update ' + file);
+    }
     console.log('  sealed', file, value);
   }
 } finally {
   fs.rmSync(temp, { recursive: true, force: true });
 }
 
-import { packageIntegrity } from './owl-integrity.mjs';
-packageIntegrity(path.dirname(source), path.dirname(dest));
+if (windowsLayout) {
+  const status = updateWindowsIntegrityArchives(
+    path.join(destApp, 'ChatGPT.exe'),
+    source,
+    dest,
+  );
+  console.log('  sealed Windows ASAR integrity:', status);
+} else {
+  const { packageIntegrity } = await import('./owl-integrity.mjs');
+  packageIntegrity(path.dirname(source), path.dirname(dest));
+}

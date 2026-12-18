@@ -27,4 +27,17 @@ assert.throws(() => updateIntegrity(fixture([
   {file:"resources\\app.asar",alg:"SHA256",value:oldHash},
   {file:"resources\\app.asar",alg:"SHA256",value:oldHash}
 ]),oldHash,newHash), /Unrecognized/);
-console.log("Windows integrity: resource round-trip, exact byte scope, idempotence, legacy and rejection cases passed");
+const webviewHash = "c".repeat(64), nextWebviewHash = "d".repeat(64);
+const two = updateIntegrity(fixture([
+  {file:"resources\\app.asar",alg:"SHA256",value:oldHash},
+  {file:"resources\\webview.asar",alg:"SHA256",value:webviewHash},
+]), webviewHash, nextWebviewHash, "resources/webview.asar");
+assert.equal(two.status, "updated");
+assert.equal([...two.buffer].filter((byte, i) => byte !== fixture([
+  {file:"resources\\app.asar",alg:"SHA256",value:oldHash},
+  {file:"resources\\webview.asar",alg:"SHA256",value:webviewHash},
+])[i]).length, 64);
+const twoResource = JSON.parse(Buffer.from(NtExecutableResource.from(NtExecutable.from(two.buffer)).entries[0].bin).toString());
+assert.equal(twoResource[0].value, oldHash);
+assert.equal(twoResource[1].value, nextWebviewHash);
+console.log("Windows integrity: resource round-trip, second-archive scope, exact byte scope, idempotence, legacy and rejection cases passed");

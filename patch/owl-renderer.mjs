@@ -10,7 +10,7 @@ function once(s, re, label, fn) {
   const m = one([...s.matchAll(re)], label);
   return s.slice(0, m.index) + fn(...m) + s.slice(m.index + m[0].length);
 }
-function manager(s) {
+export function manager(s) {
   // Owl owns the request transport in app-server-host. UI receives only the
   // public account view. Never return OAuth credentials to the webview.
   s = once(
@@ -66,7 +66,7 @@ function manager(s) {
   return desktop + '\n' + s;
 }
 
-function profile(s) {
+export function profile(s) {
   const tree = parse(s, { ecmaVersion: 'latest', sourceType: 'module' });
   const candidates = [],
     actions = [];
@@ -138,11 +138,13 @@ function profile(s) {
     s = s.slice(0, a) + replacement + s.slice(b);
   return s;
 }
-export function renderer({ locate, patch, toolbars }) {
+export function renderer({ locate, patch, toolbars, headerPicker = true }) {
   patch(locate('accountIcon:'), profile);
   patch(locate('VisualizationThreadFrames,{propagateLoadError:'), activeThread);
-  if (toolbars.length !== 22) throw Error('Expected 22 lazy copies of the shared toolbar');
-  for (const rel of toolbars) patch(rel, toolbar);
+  if (headerPicker) {
+    if (toolbars.length !== 22) throw Error('Expected 22 lazy copies of the shared toolbar');
+    for (const rel of toolbars) patch(rel, toolbar);
+  }
   patch(locate('settings.nav.clearHostFilter'), settings);
   patch(locate(managerSelector), (s) => providerDialog() + manager(s));
 }
@@ -172,7 +174,7 @@ function providerDialog() {
    ${asset('providers-ui.js')}
  };\n`;
 }
-function settings(s) {
+export function settings(s) {
   return once(
     s,
     /return\(0,(\w+)\.jsx\)\([\w.]+,\{content:\w+\?\w+:\w+,side:"right",sideOffset:\d+,disabled:[^;]{1,90}?,children:\(0,\1.jsx\)\(([\w.]+),\{ref:.{1,480}?"data-settings-panel-slug":.{1,190}?hideLabel:([^,]+),.{1,330}?\}\)\},(\w+)\.slug\)/g,
@@ -185,7 +187,7 @@ function settings(s) {
 }
 // The router module supplies a single React context even if another chunk
 // wins the race to load the shared toolbar. Update it only after render.
-function activeThread(s) {
+export function activeThread(s) {
   const at = s.indexOf('VisualizationThreadFrames,{propagateLoadError:');
   const start = s.indexOf('function ', at);
   const scope = s.slice(start, s.indexOf('}var ', start) + 1);
@@ -203,12 +205,10 @@ function activeThread(s) {
     return !id||!globalThis.__codexpp?null:${jsx}.jsx(globalThis.__cxpThreadAccountPicker,{conversationId:id,hostId:"local"},id);
   }
   `;
-  const updated = once(
-    scope,
-    /\{activeThreadId:(\w+)\}=\w+,\w+=\(0,[\w.]+\)\([\w.]+\),\w+=\(0,[\w.]+\)\([\w.]+\);/g,
-    'active thread',
-    (a, t) => a + `globalThis.__cxpPublishThread?.(${t});`,
-  );
+  const legacy = /\{activeThreadId:(\w+)\}=\w+,\w+=\(0,[\w.]+\)\([\w.]+\),\w+=\(0,[\w.]+\)\([\w.]+\);/g;
+  const current = /\{activeThreadId:(\w+)\}=\w+,[^{}]*;/g;
+  const pattern = [...scope.matchAll(legacy)].length === 1 ? legacy : current;
+  const updated = once(scope, pattern, 'active thread', (a, t) => a + `globalThis.__cxpPublishThread?.(${t});`);
   return (
     s.slice(0, start) +
     helpers +
@@ -219,7 +219,7 @@ function activeThread(s) {
     s.slice(start + scope.length)
   );
 }
-function toolbar(s) {
+export function toolbar(s) {
   const at = s.indexOf('"ms-auto flex items-center justify-end"');
   if (at < 0 || !s.slice(at - 810, at).includes('"data-app-shell-header-toolbar"'))
     throw Error('Missing shell toolbar');

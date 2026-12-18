@@ -15,8 +15,10 @@ for (const dir of [src, dst]) {
   const plist = path.join(dir, 'Info.plist');
   const field = (name) =>
     execFileSync('plutil', ['-extract', name, 'raw', plist], { encoding: 'utf8' }).trim();
-  assert.equal(field('CFBundleShortVersionString'), '26.1209.41427');
-  assert.equal(field('CFBundleVersion'), '40556');
+  const version = field('CFBundleShortVersionString');
+  const builds = { '26.1209.41427': '40556', '26.1215.40051': '44273' };
+  assert.ok(Object.hasOwn(builds, version), 'unsupported source version: ' + version);
+  assert.equal(field('CFBundleVersion'), builds[version]);
   if (dir === dst) {
     assert.equal(field('CFBundleExecutable'), 'Codex++');
     assert.equal(field('LSEnvironment.CODEX_SPARKLE_ENABLED'), 'false');

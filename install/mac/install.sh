@@ -27,7 +27,10 @@ gate() {
   b="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist" 2>/dev/null)" || die "could not read CFBundleVersion"
   info "source version: $v ($b)"
   if [ -f "$SRC_APP/Contents/Resources/webview.asar" ]; then
-    [ "$v" = "26.1209.41427" ] && [ "$b" = "40556" ] || die "unsupported two-archive build, expected ChatGPT 26.1209.41427 (40556). Use check-client to verify the unmodified official app."
+    case "$v/$b" in
+      26.1209.41427/40556|26.1215.40051/44273) ;;
+      *) die "unsupported two-archive build, expected ChatGPT 26.1209.41427 (40556) or 26.1215.40051 (44273). Use check-client to verify the unmodified official app." ;;
+    esac
     SKIP_CLAUDE_PEERS=1
     codesign --verify --deep --strict "$SRC_APP" || die "invalid source signature"
     if pgrep -qf "^$(printf '%s' "$DEST_APP/Contents/MacOS/" | sed 's/[][\\.*^$+?()|{}]/\\&/g')"; then

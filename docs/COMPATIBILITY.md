@@ -29,4 +29,4 @@ Codex++ patches official ChatGPT / Codex desktop applications. To avoid applying
    `node patch/apply.mjs --check-only --src <path-to-app.asar>` verifies whether the specified source `app.asar` matches a known tested build without extracting or modifying any files.
 
 5. **Installer Override:**
-   Both installers pass the override through when asked: `ALLOW_UNTESTED_SOURCE=1 install/mac/install.sh install` on macOS, `-AllowUntestedSource` on Windows. Use it to qualify a fresh upstream build, then record the verified hash here and in `patch/compatibility.json`.
+   The legacy single-archive install path passes the override through when asked: `ALLOW_UNTESTED_SOURCE=1 install/mac/install.sh install` on macOS, `-AllowUntestedSource` on Windows. Use it to qualify a fresh upstream build, then record the verified hash here and in `patch/compatibility.json`. The hash-gated two-archive installer (`patch/owl.mjs`) intentionally does not accept this override: add the exact archive hashes only after validating both archives on a disposable copy.

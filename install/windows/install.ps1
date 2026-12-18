@@ -35,6 +35,7 @@ if ($PSBoundParameters.ContainsKey('CheckClient') -or $PSBoundParameters.Contain
 }
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..\..").Path
 $DataDir = [IO.Path]::GetFullPath($DataDir)
+$ExplicitSource = -not [string]::IsNullOrWhiteSpace($SrcApp)
 
 function Info($msg) { Write-Host "==> $msg" }
 function Die($msg)  { Write-Host "error: $msg" -ForegroundColor Red; exit 1 }
@@ -91,20 +92,29 @@ function Invoke-Patch {
   }
   Info "installing locked patch dependencies"
   Push-Location "$RepoRoot\patch"
-  try { npm ci --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { Die "npm ci failed" } }
+  try { npm ci --ignore-scripts --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { Die "npm ci failed" } }
   finally { Pop-Location }
-  $patchArgs = @(
-    "$RepoRoot\patch\apply.mjs",
-    "--src", "$SrcApp\resources\app.asar",
-    "--out", "$DestDir\resources\app.asar"
-  )
-  if ($AllowUntestedSource) {
-    $patchArgs += "--allow-untested-source"
+  if (Test-Path "$SrcApp\resources\webview.asar") {
+    Info "patching two-archive ChatGPT 26.1215 build"
+    if ($AllowUntestedSource) {
+      Write-Host "    ! -AllowUntestedSource applies only to the legacy single-archive path; two-archive builds require exact hashes."
+    }
+    & node "$RepoRoot\patch\owl.mjs" "$SrcApp" "$DestDir"
+    if ($LASTEXITCODE -ne 0) { Die "patching failed" }
+  } else {
+    $patchArgs = @(
+      "$RepoRoot\patch\apply.mjs",
+      "--src", "$SrcApp\resources\app.asar",
+      "--out", "$DestDir\resources\app.asar"
+    )
+    if ($AllowUntestedSource) {
+      $patchArgs += "--allow-untested-source"
+    }
+    & node @patchArgs
+    if ($LASTEXITCODE -ne 0) { Die "patching failed" }
+    & node "$RepoRoot\patch\windows-integrity.mjs" "$DestDir\ChatGPT.exe" "$SrcApp\resources\app.asar" "$DestDir\resources\app.asar"
+    if ($LASTEXITCODE -ne 0) { Die "Windows ASAR integrity update failed" }
   }
-  & node @patchArgs
-  if ($LASTEXITCODE -ne 0) { Die "patching failed" }
-  & node "$RepoRoot\patch\windows-integrity.mjs" "$DestDir\ChatGPT.exe" "$SrcApp\resources\app.asar" "$DestDir\resources\app.asar"
-  if ($LASTEXITCODE -ne 0) { Die "Windows ASAR integrity update failed" }
   & node "$RepoRoot\patch\windows-long-paths.mjs" "$DestDir\resources\codex-windows-sandbox-setup.exe" "$SrcApp\resources\codex-windows-sandbox-setup.exe"
   if ($LASTEXITCODE -ne 0) { Die "Windows sandbox long-path update failed" }
 }
@@ -159,6 +169,16 @@ $SrcApp = Resolve-SourceApp
 $entry = "$DestDir\ChatGPT.exe"
 if (-not (Test-Path "$SrcApp\ChatGPT.exe")) {
   Die "ChatGPT.exe not found in $SrcApp (unexpected layout)"
+}
+if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
+  Die "node not found. Node.js required: https://nodejs.org"
+}
+if (-not $ExplicitSource) {
+  Info "checking Windows 10/11 compatibility of the installed ChatGPT client"
+  & node "$RepoRoot\install\windows\client.cjs" check
+  if ($LASTEXITCODE -ne 0) {
+    Die "Windows 10/11 compatibility check failed (see JSON above); the installed client was not changed"
+  }
 }
 
 Copy-App
