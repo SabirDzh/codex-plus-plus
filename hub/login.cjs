@@ -10,6 +10,11 @@ const { decodeClaims, authClaims } = require("./claims.cjs");
 function codexBinary() {
   if (process.env.CODEX_BIN) return process.env.CODEX_BIN;
   const name = process.platform === "win32" ? "codex.exe" : "codex";
+  if (process.platform === "darwin") {
+    const resources = process.resourcesPath || "/Applications/Codex++.app/Contents/Resources";
+    const modern = path.join(resources, "codex-cli", "bin", "codex");
+    if (fs.existsSync(modern)) return modern;
+  }
   if (process.resourcesPath) return path.join(process.resourcesPath, name);
   if (process.platform === "win32") {
     // outside the app (tools/add-account.mjs): prefer the installed Codex++ copy

@@ -77,14 +77,21 @@ ipcMain.handle("codexpp:add-account", async (_event, label) => {
 const PROFILE_ENDPOINT = "https://chatgpt.com/backend-api/wham/profiles/me";
 const PROFILE_STALE_MS = 60_000;
 let cachedProfile = null;
-let profileCacheAt = 0;
+
+function profileMembers(list) {
+  // Order matters: the first member supplies the profile card's identity.
+  // Never cache by credentials. A native slot can represent a new account.
+  return JSON.stringify(list.map(account => [account.id, account.accountId ?? null]));
+}
 
 async function fetchCombinedProfile(force = false) {
-  if (!force && cachedProfile && Date.now() - profileCacheAt < PROFILE_STALE_MS) {
-    return cachedProfile;
+  const accountList = store.accounts();
+  const members = profileMembers(accountList);
+  if (cachedProfile?.members !== members) cachedProfile = null;
+  if (!force && cachedProfile && Date.now() - cachedProfile.at < PROFILE_STALE_MS) {
+    return cachedProfile.profile;
   }
 
-  const accountList = store.accounts();
   if (accountList.length === 0) {
     return { partial: true, accounts: store.publicView().accounts };
   }
@@ -125,13 +132,14 @@ async function fetchCombinedProfile(force = false) {
     }
   }
 
-  if (collected.length === 0) {
+  // Membership may have changed while waiting for the individual responses.
+  // Discard the whole old aggregate instead of returning or caching it.
+  if (collected.length === 0 || profileMembers(store.accounts()) !== members) {
     return { partial: true, accounts: store.publicView().accounts };
   }
 
   const merged = profile.mergeProfiles(collected, { partial: hasFailed });
-  cachedProfile = merged;
-  profileCacheAt = Date.now();
+  cachedProfile = { members, at: Date.now(), profile: merged };
   return merged;
 }
 
@@ -191,8 +199,15 @@ ipcMain.handle("codexpp:routing-clear-ineligible", (_event, accountId) => {
   return routing.clearIneligible(accountId);
 });
 
-store.setActive(null);
-usage.refreshAll({ force: true }).catch(() => {});
+try {
+  store.setActive(null);
+} catch (error) {
+  if (error.code !== "CODEXPP_ACCOUNT_STORE_UNREADABLE") throw error;
+  // Leave the account store intact and the rest of the app available.
+  console.warn("==> codexpp:", error.message);
+}
+// Usage is refreshed lazily (profile menu / turn routing), so startup does not
+// spawn a second app-server and plugin sync while the UI is loading.
 
 console.log("==> codexpp hub started");
 

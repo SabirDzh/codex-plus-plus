@@ -19,12 +19,21 @@ info() { echo "==> $*"; }
 gate() {
   [ -d "$SRC_APP" ] || die "source app not found: $SRC_APP"
   local plist="$SRC_APP/Contents/Info.plist"
+  [ "$SRC_APP" != "$DEST_APP" ] && ! [ "$SRC_APP" -ef "$DEST_APP" ] || die "use a separate destination"
   [ -f "$plist" ] || die "Info.plist not found: $plist"
   [ -f "$SRC_APP/Contents/Resources/app.asar" ] || die "app.asar not found, unexpected build"
   local v b
   v="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$plist" 2>/dev/null)" || die "could not read CFBundleShortVersionString"
   b="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$plist" 2>/dev/null)" || die "could not read CFBundleVersion"
   info "source version: $v ($b)"
+  if [ -f "$SRC_APP/Contents/Resources/webview.asar" ]; then
+    [ "$v" = "26.1209.41427" ] && [ "$b" = "40556" ] || die "unsupported two-archive build, expected ChatGPT 26.1209.41427 (40556). Use check-client to verify the unmodified official app."
+    SKIP_CLAUDE_PEERS=1
+    codesign --verify --deep --strict "$SRC_APP" || die "invalid source signature"
+    if pgrep -qf "^$(printf '%s' "$DEST_APP/Contents/MacOS/" | sed 's/[][\\.*^$+?()|{}]/\\&/g')"; then
+      die "quit $APP_NAME before reinstalling"
+    fi
+  fi
   verify_computer_use_runtime "$SRC_APP"
 }
 
@@ -48,6 +57,9 @@ copy_bundle() {
   backup_existing_app
   info "copying -> $DEST_APP"
   ditto "$SRC_APP" "$DEST_APP"
+  if [ -f "$DEST_APP/Contents/Resources/owl-app.ini" ]; then
+    sed -i '' 's/^UserDataDirectoryName=Codex[[:space:]]*$/UserDataDirectoryName=CodexPP/' "$DEST_APP/Contents/Resources/owl-app.ini"
+  fi
   rm -f "$DEST_APP/Contents/embedded.provisionprofile"
   rm -rf "$DEST_APP/Contents/_CodeSignature"
 }
@@ -77,13 +89,17 @@ apply_patches() {
   # an update that adds a patch dependency does not run against a stale
   # node_modules left behind by an earlier install.
   info "installing locked patch dependencies"
-  npm --prefix "$REPO_DIR/patch" ci --no-audit --no-fund || die "npm ci failed"
+  npm --prefix "$REPO_DIR/patch" ci --ignore-scripts --no-audit --no-fund || die "npm ci failed"
   local patch_args=(
     --src "$SRC_APP/Contents/Resources/app.asar"
     --out "$DEST_APP/Contents/Resources/app.asar"
   )
   if [ -n "${ALLOW_UNTESTED_SOURCE:-}" ]; then
     patch_args+=(--allow-untested-source)
+  fi
+  if [ -f "$SRC_APP/Contents/Resources/webview.asar" ]; then
+    node "$REPO_DIR/patch/owl.mjs" "$SRC_APP" "$DEST_APP"
+    return
   fi
   node "$REPO_DIR/patch/apply.mjs" "${patch_args[@]}"
   # Builds with the embedded-integrity fuse on (26.901+) abort at startup
@@ -170,7 +186,12 @@ verify_computer_use_runtime() {
   local app="$1" rel metadata
   # Older source builds may not ship the native Computer Use runtime.
   [ -d "$app/$COMPUTER_USE_REL" ] || return 0
-  for rel in Contents/Resources/codex Contents/Resources/codex-code-mode-host \
+  local engine="Contents/Resources/codex" host="Contents/Resources/codex-code-mode-host"
+  if [ -d "$app/Contents/Resources/codex-cli/CodexCLI.app" ]; then
+    engine="Contents/Resources/codex-cli/CodexCLI.app"
+    host="Contents/Resources/codex-cli/bin/codex-code-mode-host"
+  fi
+  for rel in "$engine" "$host" \
              Contents/Resources/cua_node/bin/node Contents/Resources/cua_node/bin/node_repl \
              "$COMPUTER_USE_REL"; do
     [ -e "$app/$rel" ] || die "Computer Use runtime missing: $app/$rel"
@@ -196,7 +217,7 @@ sign_bundle() {
   verify_computer_use_runtime "$DEST_APP"
   info "ad-hoc signing (inside out)"
   find "$DEST_APP" -mindepth 1 \
-       -path "$DEST_APP/$COMPUTER_USE_REL" -prune -o \
+       -path "$DEST_APP/$COMPUTER_USE_REL" -prune -o -path "$DEST_APP/Contents/Resources/codex-cli" -prune -o \
        \( -name '*.app' -o -name '*.framework' -o -name '*.xpc' \
           -o -name '*.docktileplugin' -o -name '*.dylib' -o -name '*.so' -o -name '*.node' \) -print \
     | awk '{print gsub(/\//,"/") "\t" $0}' | sort -rn | cut -f2- \
@@ -217,7 +238,7 @@ sign_bundle() {
   codesign --force --sign - --timestamp=none --options runtime --entitlements "$ENT" "$DEST_APP"
   codesign --verify --strict "$DEST_APP" || die "signature verification failed"
   verify_computer_use_runtime "$DEST_APP"
-  xattr -cr "$DEST_APP" 2>/dev/null || true
+  # Preserve extended attributes, including any quarantine metadata.
 }
 
 reseal_bundle() {
@@ -228,7 +249,7 @@ reseal_bundle() {
   codesign --force --sign - --timestamp=none --options runtime --entitlements "$ENT" "$DEST_APP"
   codesign --verify --strict "$DEST_APP" || die "signature verification failed"
   verify_computer_use_runtime "$DEST_APP"
-  xattr -cr "$DEST_APP" 2>/dev/null || true
+  # Preserve extended attributes, including any quarantine metadata.
 }
 
 summary() {
@@ -254,11 +275,11 @@ case "${1:-install}" in
     install_launcher
     apply_patches
     install_hub
-    node "$REPO_DIR/hub/home.cjs" "$USER_DATA_DIR"
-    install_claude_peers
     edit_plist
     write_entitlements
     sign_bundle
+    node "$REPO_DIR/hub/home.cjs" "$USER_DATA_DIR"
+    install_claude_peers
     summary
     ;;
   resign)
@@ -277,6 +298,9 @@ case "${1:-install}" in
     reseal_bundle
     info "hub updated"
     ;;
+  check-client|open-client)
+    exec /bin/bash "$REPO_DIR/install/mac/client.sh" "$@"
+    ;;
   gate|check)
     gate
     ;;
@@ -288,7 +312,7 @@ case "${1:-install}" in
     echo "note: $USER_DATA_DIR was kept. delete it manually if you want a clean slate."
     ;;
   *)
-    die "usage: $0 [install|hub|resign|gate|uninstall]"
+    die "usage: $0 [install|hub|resign|gate|uninstall|check-client|open-client]"
     ;;
 esac
 fi

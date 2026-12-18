@@ -34,7 +34,11 @@ async function logoutPlan(accountId) {
     return { ok: true, next: null, credentials: null, signOut: false };
   }
 
-  const next = store.accounts().find((account) => account.id !== accountId) ?? null;
+  // A chat can temporarily run under a different account. Leaving it should
+  // return to the user's chosen default, not the first entry in list order.
+  const data = store.read();
+  const remaining = store.accounts(data).filter(account => account.id !== accountId);
+  const next = remaining.find(account => account.id === data.defaultAccountId) ?? remaining[0] ?? null;
   if (!next) return { ok: true, next: null, credentials: null, signOut: true };
 
   const credentials = await tokens.credentialsFor(next.id);
@@ -43,21 +47,28 @@ async function logoutPlan(accountId) {
 }
 
 function logoutCommit(accountId, nextId) {
-  const account = store.findAccount(accountId);
-  if (!account) return store.publicView();
-
-  if (account.native) native.archive(backupPath());
-  else store.removeAccount(accountId);
-
-  if (nextId) {
-    store.setActive(nextId);
-    store.setPreferred(nextId);
-  } else if (store.read().activeAccountId === accountId) {
-    store.setActive(null);
+  const data = store.read();
+  const list = store.accounts(data);
+  const account = list.find(entry => entry.id === accountId);
+  // Some hosts have already signed out by the time the UI acknowledges it.
+  // Forget only explicit references to that native slot; don't create a file
+  // (or archive anything) for an already clean, signed-out installation.
+  if (!account && (accountId !== native.NATIVE_ID ||
+      !(data.activeAccountId === accountId || data.defaultAccountId === accountId ||
+        Object.keys(data.native).length > 0 || Object.values(data.assignments).includes(accountId)))) {
+    return store.publicView();
   }
-
-  if (store.read().defaultAccountId === accountId) store.setPreferred(null);
-
+  if (nextId != null) {
+    const active = data.activeAccountId ?? store.activeAccountId(data);
+    if (nextId === accountId || !list.some(entry => entry.id === nextId) ||
+        (active != null && active !== accountId && active !== nextId)) {
+      throw new Error("Account list changed. Please select the account again.");
+    }
+  }
+  if (account?.native && !native.archive(backupPath())) {
+    throw new Error("The native account could not be signed out.");
+  }
+  store.removeAccount(accountId, nextId);
   return store.publicView();
 }
 

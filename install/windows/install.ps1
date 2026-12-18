@@ -18,10 +18,21 @@ param(
   [string]$AppName = "Codex++",
   [switch]$NoDesktopShortcut,
   [switch]$AllowUntestedSource,
-  [switch]$SkipClaudePeers
+  [switch]$SkipClaudePeers,
+  # Run a standalone, non-installing check or launch of the unmodified client.
+  [switch]$CheckClient,
+  [switch]$OpenClient
 )
 
 $ErrorActionPreference = "Stop"
+if ($PSBoundParameters.ContainsKey('CheckClient') -or $PSBoundParameters.ContainsKey('OpenClient')) {
+  if (($CheckClient -eq $OpenClient) -or $PSBoundParameters.Count -ne 1) {
+    throw 'Use -CheckClient or -OpenClient by itself. Neither is an installation option.'
+  }
+  $mode = if ($OpenClient) { 'Open' } else { 'Check' }
+  & (Join-Path $PSScriptRoot 'client.ps1') -Action $mode
+  exit $LASTEXITCODE
+}
 $RepoRoot = (Resolve-Path "$PSScriptRoot\..\..").Path
 $DataDir = [IO.Path]::GetFullPath($DataDir)
 

@@ -95,7 +95,7 @@ function findFiles(baseDir, pattern) {
   return matches;
 }
 
-function collectSourceUnpackedSets(srcPath) {
+export function collectSourceUnpackedSets(srcPath) {
   const raw = getRawHeader(srcPath);
   const header = JSON.parse(raw.headerString);
   const unpackedFiles = new Set();
@@ -121,7 +121,7 @@ function collectSourceUnpackedSets(srcPath) {
   return { unpackedFiles, unpackedDirs };
 }
 
-function buildStreams(baseDir, unpackedFiles, unpackedDirs) {
+export function buildStreams(baseDir, unpackedFiles, unpackedDirs) {
   const streams = [];
 
   function walk(currentDir) {
@@ -357,4 +357,4 @@ async function main() {
   info("done");
 }
 
-main();
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) main();

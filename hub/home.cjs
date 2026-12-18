@@ -3,10 +3,8 @@ const os = require('node:os');
 const path = require('node:path');
 
 const marker = '.codexpp-home.json';
-const files = ['auth.json', 'config.toml', 'AGENTS.md', 'models_cache.json',
-  '.codex-global-state.json', 'history.jsonl', 'session_index.jsonl'];
-const directories = ['sessions', 'archived_sessions', 'skills', 'rules', 'memories',
-  'plugins', 'automations', 'attachments', 'mcp'];
+const files = ['auth.json', 'config.toml', 'history.jsonl', 'session_index.jsonl'];
+const directories = ['sessions', 'archived_sessions', 'attachments'];
 
 function canonical(target) {
   const absolute = path.resolve(target);
@@ -47,6 +45,20 @@ function snapshotDatabase(source, destination, sourceHome, finalHome) {
   finally { db.close(); }
   const copy = new DatabaseSync(destination);
   try {
+    if (path.basename(source) === '.codex-global-state.sqlite') {
+      copy.exec("DELETE FROM settings WHERE key IN ('electron-mac-push-deregistration-token','plugin-oauth-install-reconciliation-by-state-v1')");
+      return;
+    }
+    if (path.basename(source) === 'codex.db') {
+      // Keep local chat catalog and migrations. Never resume live tasks or copy automations.
+      for (const {name} of copy.prepare("SELECT name FROM sqlite_master WHERE type='table'").all()) {
+        if (name.startsWith('sqlite_') || name.startsWith('local_thread_catalog') ||
+            ['codex_schema_migrations','thread_timeline_ledger'].includes(name)) continue;
+        if (/^[a-z_]+$/.test(name)) copy.exec('DELETE FROM "' + name + '"');
+      }
+      return;
+    }
+    if (!path.basename(source).startsWith('state_')) return;
     const columns = copy.prepare('PRAGMA table_info(threads)').all();
     if (columns.some(c => c.name === 'rollout_path') && columns.some(c => c.name === 'id')) {
       const update = copy.prepare('UPDATE threads SET rollout_path = ? WHERE id = ?');
@@ -71,13 +83,32 @@ function initialize({ source = process.env.CODEX_HOME || path.join(os.homedir(),
   fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
   // Failed imports stay separate; only a completed snapshot becomes the live home.
   const staging = fs.mkdtempSync(destination + '.import-');
+  if (!fs.existsSync(path.join(source, '.codex-global-state.sqlite')))
+    copyEntry(path.join(source, '.codex-global-state.json'), path.join(staging, '.codex-global-state.json'));
   for (const name of files) copyEntry(path.join(source, name), path.join(staging, name));
   if (fs.existsSync(source)) {
     for (const name of fs.readdirSync(source)) {
-      if (/^(state|thread_history)_\d+\.sqlite$/.test(name))
+      if (name === '.codex-global-state.sqlite' || /^(state|thread_history|turn_metadata|goals)_\d+\.sqlite$/.test(name))
         snapshotDatabase(path.join(source, name), path.join(staging, name), source, destination);
     }
   }
+  const catalog = path.join(source, 'sqlite', 'codex.db');
+  if (fs.existsSync(catalog) && !fs.lstatSync(catalog).isSymbolicLink()) {
+    fs.mkdirSync(path.join(staging, 'sqlite'), {mode:0o700});
+    snapshotDatabase(catalog, path.join(staging, 'sqlite', 'codex.db'), source, destination);
+  }
+  const config = path.join(staging, 'config.toml');
+  if (fs.existsSync(config) && process.platform === 'darwin') {
+    // Generated helper commands contain absolute paths, including a nested CODEX_HOME.
+    const destApp = process.env.DEST_APP || '/Applications/Codex++.app';
+    const raw = fs.readFileSync(config, 'utf8');
+    const settings = raw.split('\n').map(line => line.startsWith('[projects.') ? line :
+      line.replaceAll(source, () => destination)
+          .replaceAll('/Applications/ChatGPT.app/Contents/Resources/', () => destApp + '/Contents/Resources/'));
+    fs.writeFileSync(config, settings.join('\n'));
+    fs.chmodSync(config, 0o600);
+  }
+  if (fs.existsSync(path.join(staging,'auth.json'))) fs.chmodSync(path.join(staging,'auth.json'),0o600);
   // Capture the thread index before walking transcripts: newly created source
   // threads must not enter the snapshot after their directory was already copied.
   for (const name of directories) copyEntry(path.join(source, name), path.join(staging, name));

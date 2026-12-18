@@ -32,15 +32,15 @@ async function collect(force) {
       store.updateAccount(account.id, {
         ...emptyUsage(), usageAt: Date.now(),
         usageError: 'Unable to refresh this account session. Sign in again.'
-      });
+      }, account.accountId);
     }
   }
 
   const results = await probe.readUsage(credentials);
-  for (const { id } of credentials) {
+  for (const { id, accountId } of credentials) {
     store.updateAccount(id, results.has(id)
       ? { ...results.get(id), usageError: null }
-      : { ...emptyUsage(), usageAt: Date.now(), usageError: 'Unable to fetch usage. Try again.' });
+      : { ...emptyUsage(), usageAt: Date.now(), usageError: 'Unable to fetch usage. Try again.' }, accountId);
   }
 
   return store.publicView();

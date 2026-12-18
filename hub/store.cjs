@@ -27,20 +27,39 @@ function storePath() {
   return path.join(userDataDir(), "accounts.json");
 }
 
+function emptyStore() {
+  return { version: 1, accounts: [], assignments: {}, defaultAccountId: null, activeAccountId: null, native: {} };
+}
+
+function storageError() {
+  // A JSON parser error can quote part of the private account file.
+  const error = new Error("Cannot read the account list. Its existing contents have not been changed.");
+  error.code = "CODEXPP_ACCOUNT_STORE_UNREADABLE";
+  return error;
+}
+
 function read() {
+  let bytes;
   try {
-    const data = JSON.parse(fs.readFileSync(storePath(), "utf8"));
-    return {
-      version: data.version ?? 1,
-      accounts: Array.isArray(data.accounts) ? data.accounts : [],
-      assignments: data.assignments ?? {},
-      defaultAccountId: data.defaultAccountId ?? null,
-      activeAccountId: data.activeAccountId ?? null,
-      native: data.native ?? {}
-    };
-  } catch {
-    return { version: 1, accounts: [], assignments: {}, defaultAccountId: null, activeAccountId: null, native: {} };
+    bytes = fs.readFileSync(storePath(), "utf8");
+  } catch (error) {
+    // Only a missing file is a first launch. A corrupt or inaccessible file
+    // must not be silently replaced by the next ordinary selection.
+    if (error.code === "ENOENT") return emptyStore();
+    throw storageError();
   }
+  let data;
+  try { data = JSON.parse(bytes); } catch { throw storageError(); }
+  const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+  if (!record(data) || (data.version != null && data.version !== 1) ||
+      (data.accounts !== undefined && (!Array.isArray(data.accounts) || !data.accounts.every(record))) ||
+      (data.assignments != null && !record(data.assignments)) || (data.native != null && !record(data.native))) {
+    throw storageError();
+  }
+  return {
+    ...data, version: data.version ?? 1, accounts: data.accounts ?? [], assignments: data.assignments ?? {},
+    defaultAccountId: data.defaultAccountId ?? null, activeAccountId: data.activeAccountId ?? null, native: data.native ?? {}
+  };
 }
 
 function write(data) {
@@ -54,7 +73,12 @@ function write(data) {
 function accounts(data = read()) {
   const list = [];
   const base = native.read();
-  if (base) list.push({ ...base, ...data.native });
+  if (base) {
+    // The local "native" slot can change independently of this app. Discard
+    // unbound legacy display data rather than show another identity's status.
+    const cache = base.accountId && data.native?.displayOwner === base.accountId ? data.native : {};
+    list.push({ ...base, ...cache });
+  }
 
   const claimed = new Set(list.map((a) => a.accountId).filter(Boolean));
   for (const account of data.accounts) {
@@ -75,17 +99,20 @@ function activeAccountId(data = read()) {
   return list.find((a) => a.id === native.NATIVE_ID)?.id ?? list[0]?.id ?? null;
 }
 
-function updateAccount(id, changes) {
+function updateAccount(id, changes, expectedAccountId) {
   const data = read();
 
   if (id === native.NATIVE_ID) {
-    data.native = { ...data.native, ...changes };
+    const current = native.read();
+    if (!current?.accountId || (expectedAccountId !== undefined && expectedAccountId !== current.accountId)) return null;
+    const cache = data.native?.displayOwner === current.accountId ? data.native : {};
+    data.native = { ...cache, ...changes, displayOwner: current.accountId };
     write(data);
     return findAccount(id);
   }
 
   const index = data.accounts.findIndex((a) => a.id === id);
-  if (index === -1) return null;
+  if (index === -1 || (expectedAccountId !== undefined && data.accounts[index].accountId !== expectedAccountId)) return null;
   data.accounts[index] = { ...data.accounts[index], ...changes };
   write(data);
   return data.accounts[index];
@@ -102,14 +129,25 @@ function upsertAccount(account) {
   return data.accounts[slot];
 }
 
-function removeAccount(id) {
+// Finalize a successful sign-out in one account-store write. The caller has
+// already archived native sign-in data, if applicable.
+function removeAccount(id, nextId = null) {
   const data = read();
-  const index = data.accounts.findIndex((a) => a.id === id);
-  if (index === -1) return false;
-  data.accounts.splice(index, 1);
-  if (data.defaultAccountId === id) data.defaultAccountId = data.accounts[0]?.id ?? null;
-  if (data.activeAccountId === id) data.activeAccountId = null;
-  delete data.assignments[id];
+  if (id === native.NATIVE_ID) {
+    data.native = {};
+  } else {
+    const index = data.accounts.findIndex(a => a.id === id);
+    if (index === -1) return false;
+    data.accounts.splice(index, 1);
+  }
+  for (const [hostId, assignedId] of Object.entries(data.assignments)) {
+    if (assignedId === id) delete data.assignments[hostId];
+  }
+  if (nextId != null) data.activeAccountId = nextId;
+  else if (data.activeAccountId === id) data.activeAccountId = null;
+  if (data.defaultAccountId === id || (nextId != null && data.defaultAccountId == null)) {
+    data.defaultAccountId = nextId ?? accounts(data)[0]?.id ?? null;
+  }
   write(data);
   return true;
 }
@@ -127,7 +165,11 @@ function setPreferred(id) {
 }
 
 function publicView() {
-  const data = read();
+  let data;
+  try { data = read(); } catch (error) {
+    if (error.code !== "CODEXPP_ACCOUNT_STORE_UNREADABLE") throw error;
+    return { activeAccountId: null, defaultAccountId: null, accounts: [], assignments: {}, storageError: error.message };
+  }
   return {
     activeAccountId: activeAccountId(data),
     defaultAccountId: data.defaultAccountId,

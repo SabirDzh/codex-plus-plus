@@ -6,7 +6,7 @@ export default {
   glob: ".vite/build/preload.js",
   marker: 'exposeInMainWorld("__cxpResets"',
   apply(source) {
-    matchOnce(source, "exposeInMainWorld\\(`electronBridge`", "electronBridge exposure in preload");
+    matchOnce(source, "exposeInMainWorld\\([`\"]electronBridge[`\"]", "electronBridge exposure in preload");
     const injection = [
       "",
       ";(() => {",

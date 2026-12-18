@@ -1,5 +1,9 @@
 # Codex++
 
+> **macOS · ChatGPT 26.1209.41427 (40556)**
+> Для этой локальной сборки см. [установку, проверку и ограничения](README-26.1209.md).
+> Текст ниже описывает исходную версию проекта.
+
 Multiple ChatGPT subscriptions in one Codex desktop app.
 
 Windows 26.901 also includes **Settings → Providers**, directly below Analytics:

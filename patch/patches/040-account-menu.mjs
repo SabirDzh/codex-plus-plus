@@ -65,7 +65,7 @@ function reactNamespace(source) {
   throw new Error("react namespace not found");
 }
 
-function block({ jsx, menu, item, react }) {
+export function block({ jsx, menu, item, react }) {
   const icon = (path, vb) =>
     `function _cxpIcon(_p){` +
     `return(0,${jsx}.jsx)(\`svg\`,{className:_p.className,viewBox:\`${vb || "0 0 20 20"}\`,fill:\`none\`,` +
