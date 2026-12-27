@@ -61,6 +61,7 @@ jobs:
           node --test tools/test-home.cjs
           node tools/test-chatgpt-web-lifecycle.mjs
           node tools/test-auth-refresh.mjs
+          node tools/test-owl-windows-compatibility.mjs
           node tools/test-windows-integrity.mjs
           node tools/test-windows-long-paths.mjs
           node tools/test-mac-integrity.mjs

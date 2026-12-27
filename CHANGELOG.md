@@ -17,6 +17,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Windows 26.1218.51550 (Store 26.1218.6710.0) compatibility**: recognize the exact two-archive source pair, reuse the shared-toolbar adapter, normalize ASAR read paths on Windows, and verify the shared account picker while retaining strict source and PE integrity checks.
+
 - **Routing after a quota reset**: transient `usageLimitExceeded`, `429_quota`
   and `rate_limited` events no longer permanently exclude accounts. Old transient
   markers are ignored; exhausted quotas and persistent auth exclusions still

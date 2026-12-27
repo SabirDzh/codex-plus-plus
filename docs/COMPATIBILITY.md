@@ -14,6 +14,14 @@ Codex++ patches official ChatGPT / Codex desktop applications. To avoid applying
 | Windows (`win32`) | `26.901.41600` | `26.901.5280.0` | `6579c4326cccdb508d079ecc878ad4725451b2234370d2ed9d4db53939cf99c7` | 2026-09-05 | Astra, account/reset UI, inline providers, model selection, scrolling, live Go tools and quota refresh verified; see [evidence and limits](provider-tools-and-usage-0905.md) |
 | macOS (`darwin`) | `26.901.51231` | `8109` | `64fc2f27d2dddfa968acfacbe5e4e0328071bdc406351ff4a7d18f0b4692c83d` | 2026-09-09 | Astra port verified with all 24 patches (per-chat accounts, native-pipe peers included); embedded ASAR integrity kept and rewritten in `Info.plist`; provider keys through the login keychain helper; live CDP smoke and keychain round trip passed, see [macOS 26.901 log](astra-macos-26.901.md) |
 
+## Two-archive Windows build 26.1218
+
+The Windows Store x64 package `26.1218.6710.0` contains internal application version `26.1218.51550`. Its source archives are recognized by the shared Windows Owl profile in [patch/owl-windows-profiles.mjs](../patch/owl-windows-profiles.mjs); the exact SHA-256 pair is checked before patching. The two Windows 26.1215 profiles remain unchanged. The Mac profile table is unchanged.
+
+Validation on Windows 11 (OS build 26300) used the registered Store package and a separate writable copy: all selected host and renderer transformations passed syntax checks, both archives were repacked, the copied executable's two embedded ASAR integrity digests matched, and the original source hashes remained unchanged. Deep ASAR, shared-toolbar and fail-closed source guard regressions are configured to run on the Windows and POSIX CI matrix. The local verification copy used an empty profile and preserved the original native sandbox helper. The default helper manifest transformation also succeeded on the exact source in memory, without changing its original file. A clean-profile application process started and presented a window; no authentication was performed.
+
+The modified Windows executable is not OpenAI-signed. This validation does not establish authenticated account switching, live Local Work, or full Windows 10/11 GUI compatibility. Unknown or mixed archive pairs still fail closed.
+
 ## Rules
 
 1. **Gate Enforcement:**
