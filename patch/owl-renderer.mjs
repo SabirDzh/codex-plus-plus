@@ -2,6 +2,7 @@ import { parse } from 'acorn';
 import { visit } from './lib/ast.mjs';
 import { managerSelector } from './lib/manager.mjs';
 import { block } from './patches/040-account-menu.mjs';
+import { poolRow } from './owl-pool.mjs';
 function one(a, label) {
   if (a.length !== 1) throw Error(label + ' expected 1, found ' + a.length);
   return a[0];
@@ -129,7 +130,7 @@ export function profile(s) {
     [
       fn.start,
       fn.start,
-      adapter + block({ jsx, menu: '_cxpMenuAdapter', item: '_cxpMenuItem', react }) + '\n',
+      adapter + block({ jsx, menu: '_cxpMenuAdapter', item: '_cxpMenuItem', react, poolRow }) + '\n',
     ],
     [pos, pos + children.length, next],
     [logout.start, logout.end, 'globalThis.__cxpLogOut(' + s.slice(logout.start, logout.end) + ')'],
@@ -142,8 +143,10 @@ export function renderer({ locate, patch, toolbars, headerPicker = true }) {
   patch(locate('accountIcon:'), profile);
   patch(locate('VisualizationThreadFrames,{propagateLoadError:'), activeThread);
   if (headerPicker) {
-    if (toolbars.length !== 22) throw Error('Expected 22 lazy copies of the shared toolbar');
-    for (const rel of toolbars) patch(rel, toolbar);
+    const shared = headerPicker === 'shared';
+    const count = shared ? 1 : 22;
+    if (toolbars.length !== count) throw Error('Expected ' + count + ' toolbar chunks');
+    for (const rel of toolbars) patch(rel, s => toolbar(s, shared));
   }
   patch(locate('settings.nav.clearHostFilter'), settings);
   patch(locate(managerSelector), (s) => providerDialog() + manager(s));
@@ -193,7 +196,7 @@ export function activeThread(s) {
   const scope = s.slice(start, s.indexOf('}var ', start) + 1);
   const [, react] = one([...scope.matchAll(/\(0,(\w+)\.useEffect\)/g)], 'layout React');
   const [, jsx] = one([...scope.matchAll(/\(0,(\w+)\.jsx\)\(\w+,\{activeThreadId:/g)], 'layout jsx');
-  const helpers = headerHelpers({ jsx, react });
+  const helpers = headerHelpers({ jsx, react, owl: true });
   const code = `
   function _cxpSubscribe(callback){
     globalThis.addEventListener("cxp-current-thread",callback);
@@ -219,12 +222,16 @@ export function activeThread(s) {
     s.slice(start + scope.length)
   );
 }
-export function toolbar(s) {
+export function toolbar(s, shared = false) {
   const at = s.indexOf('"ms-auto flex items-center justify-end"');
-  if (at < 0 || !s.slice(at - 810, at).includes('"data-app-shell-header-toolbar"'))
+  if (at < 0 || (!shared && !s.slice(at - 810, at).includes('"data-app-shell-header-toolbar"')))
     throw Error('Missing shell toolbar');
-  const start = s.lastIndexOf('function ', at);
-  const scope = s.slice(start, s.indexOf('}function ', at) + 1);
+  const start = s.lastIndexOf(shared ? 'function(' : 'function ', at);
+  const scope = s.slice(start, shared ? at + 480 : s.indexOf('}function ', at) + 1);
+  if (shared && (s.lastIndexOf('"ms-auto flex items-center justify-end"') !== at ||
+      !/\{children:\w+,compact:\w+,allowShrink:\w+,secondary:\w+\}/.test(scope) ||
+      !scope.includes('"hidden @2xl/app-shell-header-toolbar:contents"')))
+    throw Error('Unexpected shared toolbar actions');
   const [children, jsx] = one(
     [...scope.matchAll(/\(0,(\w+)\.jsxs\)\("div",\{className:\w+,children:\[\w+,\w+\]\}\)/g)],
     'trailing actions',

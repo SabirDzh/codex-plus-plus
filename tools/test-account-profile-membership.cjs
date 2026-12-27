@@ -14,6 +14,8 @@ function fixture() {
   const accounts = () => members.map(([id, accountId]) => ({ id, accountId }));
   const idle = { start: () => new Promise(()=>{}) };
   const stubs = {
+    './trusted-ipc.cjs':require('../hub/trusted-ipc.cjs'),
+    './request-guard.cjs':require('../hub/request-guard.cjs'),
     electron: {ipcMain:{handle:(k,v)=>handlers.set(k,v),on(){}},app:{on(){}}},
     './store.cjs': {accounts,setActive(){},publicView:()=>({accounts:accounts().map(a=>({id:a.id}))})},
     './tokens.cjs': {accessTokenFor:async()=> 'fixture-only'},
@@ -22,6 +24,7 @@ function fixture() {
   };
   for (const name of ['login','usage','accounts','routing','provider-main','resets','web-session']) stubs['./'+name+'.cjs']={};
   const context = {
+    AbortSignal,
     require(name){assert.ok(Object.hasOwn(stubs,name),'unexpected dependency: '+name);return stubs[name];},
     console:{log(){},warn(){},error(){}},
     fetch:async(_url, options)=>{
@@ -32,7 +35,9 @@ function fixture() {
     }
   };
   vm.runInNewContext(fs.readFileSync(path.join(__dirname,'../hub/main.cjs'),'utf8'),context);
-  return {set:list=>{members=list;},read:()=>handlers.get('codexpp:combined-profile')(null,false),
+  const mainFrame = {url:'app://-/'};
+  const event = {senderFrame:mainFrame,sender:{mainFrame}};
+  return {set:list=>{members=list;},read:()=>handlers.get('codexpp:combined-profile')(event,false),
     loads:()=>loads, pause:()=>{let release;delay=new Promise(resolve=>{release=resolve;});return release;}};
 }
 

@@ -1,4 +1,5 @@
 (() => {
+  if (location.protocol !== 'app:' || location.hostname !== '-' || window.top !== window) return;
   if (globalThis.__cxpAccountsSubmenuInstalled) return true;
   globalThis.__cxpAccountsSubmenuInstalled = true;
 
@@ -20,7 +21,7 @@
   .cxp-accounts-trigger-chevron { color: var(--color-text-secondary, #aaa); font-size: 15px; line-height: 1; }
   .cxp-acct-panel {
     position: fixed; z-index: 2147483600; display: none;
-    width: 492px; max-width: calc(100vw - 16px);
+    width: 492px; max-width: calc(100vw - 16px); max-height: calc(100vh - 16px); overflow-y: auto;
     padding: 10px; border-radius: 12px;
     border: 1px solid var(--color-border-subtle, #3a3b3d);
     background: var(--color-surface-elevated-secondary, #1f2022);
@@ -32,6 +33,13 @@
     box-sizing: border-box;
   }
   .cxp-acct-panel.open { display: grid; }
+  .cxp-acct-vault {
+    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
+    gap: 8px; padding: 7px 10px; border-radius: 7px; color: inherit;
+    font: inherit; font-size: 13px; text-align: left; cursor: pointer; background: transparent;
+  }
+  .cxp-acct-vault:hover { background: var(--color-surface-tertiary, #2c2d30); }
+  .cxp-acct-vault[aria-checked="true"] span { color: var(--color-chart-green, #30b87a); }
   .cxp-acct-panel::before { content: ""; position: absolute; left: -14px; top: 0; bottom: 0; width: 14px; }
   .cxp-acct-card {
     min-width: 0; padding: 10px; border-radius: 10px;
@@ -51,6 +59,7 @@
   .cxp-acct-main { flex: 1; min-width: 0; }
   .cxp-acct-name-row { display: flex; align-items: center; min-width: 0; gap: 4px; }
   .cxp-acct-name { font-size: 13px; font-weight: 500; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .cxp-acct-plan { flex: none; font-size: 11px; color: var(--color-text-secondary, #aaa); white-space: nowrap; }
   .cxp-acct-email { display: block; margin-top: 1px; font-size: 10px; line-height: 1.3; color: var(--color-text-secondary, #a0a0a4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .cxp-acct-badge { flex: none; font-size: 9px; line-height: 14px; padding: 0 4px; border-radius: 4px; border: 1px solid var(--color-border-subtle, #3a3b3d); color: var(--color-text-secondary, #aaa); }
   .cxp-acct-actions { display: flex; align-items: center; gap: 5px; flex: none; color: var(--color-text-secondary, #aaa); }
@@ -58,6 +67,8 @@
   .cxp-acct-logout:hover { opacity: 1; background: rgba(255,255,255,.08); }
   .cxp-acct-check { display: flex; align-items: center; color: var(--color-text-primary, #eee); }
   .cxp-acct-usage { display: flex; gap: 6px; min-width: 0; }
+  .cxp-acct-status { font-size: 11px; line-height: 15px; color: var(--color-text-secondary, #aaa); }
+  .cxp-acct-status[data-warning] { color: var(--color-chart-orange, #e9a365); }
   .cxp-usage-card { flex: 1; min-width: 0; padding: 3px 5px; border-radius: 6px; border: 1px solid var(--color-border-subtle, #38393b); background: var(--color-surface-tertiary, #2b2c2e); }
   .cxp-usage-row { display: flex; align-items: baseline; justify-content: space-between; gap: 3px; }
   .cxp-usage-label { font-size: 9px; line-height: 13px; color: var(--color-text-primary, #eee); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
@@ -137,12 +148,12 @@
     const date = new Date(value);
     if (Number.isNaN(date.getTime())) return null;
     const now = new Date();
-    const time = new Intl.DateTimeFormat(undefined, { hour: '2-digit', minute: '2-digit' }).format(date);
+    const time = new Intl.DateTimeFormat('ru-RU', { hour: '2-digit', minute: '2-digit' }).format(date);
     if (date.toDateString() === now.toDateString()) return time;
     const tomorrow = new Date(now);
     tomorrow.setDate(tomorrow.getDate() + 1);
-    if (date.toDateString() === tomorrow.toDateString()) return 'Tomorrow ' + time;
-    return new Intl.DateTimeFormat(undefined, { weekday: 'short', hour: '2-digit', minute: '2-digit' }).format(date);
+    if (date.toDateString() === tomorrow.toDateString()) return 'Завтра ' + time;
+    return new Intl.DateTimeFormat('ru-RU', { day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit' }).format(date);
   }
 
   function windowsOf(account) {
@@ -166,15 +177,31 @@
   }
 
   function windowLabel(kind) {
-    if (kind === 'fiveHour') return '5h left';
-    if (kind === 'weekly') return 'Weekly left';
-    return 'Usage left';
+    if (kind === 'fiveHour') return '5 часов';
+    if (kind === 'weekly') return 'Неделя';
+    return 'Лимит';
   }
 
   function leftPercent(window) {
     return typeof window?.usedPercent === 'number' && Number.isFinite(window.usedPercent)
-      ? Math.max(0, Math.round(100 - window.usedPercent))
+      ? Math.max(0, Math.min(100, 100 - window.usedPercent))
       : null;
+  }
+
+  function remaining(left) {
+    if (left == null) return '—';
+    if (left > 0 && left < 1) return '<1%';
+    return Math.floor(left) + '%';
+  }
+
+  function status(account, measured) {
+    const pause = account.pause;
+    if (pause?.kind === 'denied') return 'Сервис ограничил доступ. Проверьте аккаунт.';
+    if (pause?.kind === 'reauth' || account.sessionUnavailable) return 'Нужен повторный вход';
+    if (pause?.until) return 'Пауза до ' + resetLabel(pause.until);
+    if (account.usageRestricted) return 'Сервис ограничил использование подписки';
+    if (account.usageError) return measured ? 'Последний замер. Обновить не удалось.' : 'Лимиты временно недоступны';
+    return measured ? '' : 'Лимиты пока не получены';
   }
 
   function makeAvatar(account, index) {
@@ -189,7 +216,8 @@
     const card = el('div', 'cxp-usage-card');
     const row = el('div', 'cxp-usage-row');
     const left = leftPercent(entry.window);
-    row.append(el('span', 'cxp-usage-label', windowLabel(entry.kind)), el('span', 'cxp-usage-pct', left == null ? '—' : `${left}%`));
+    row.append(el('span', 'cxp-usage-label', windowLabel(entry.kind)), el('span', 'cxp-usage-pct', remaining(left)));
+    card.title = windowLabel(entry.kind) + ' · осталось ' + remaining(left);
     card.append(row);
     const reset = resetLabel(entry.window.resetAt);
     if (reset) card.append(el('span', 'cxp-usage-reset', reset));
@@ -203,8 +231,12 @@
     const reset = resetLabel(entry.window.resetAt);
     head.append(el('span', 'cxp-usage-label', windowLabel(entry.kind)));
     if (reset) head.append(el('span', 'cxp-usage-reset', reset));
+    head.append(el('span', 'cxp-usage-pct', remaining(left)));
     const track = el('div', 'cxp-usage-track');
     const fill = el('div', 'cxp-usage-fill');
+    track.setAttribute('role', 'progressbar');
+    track.setAttribute('aria-label', windowLabel(entry.kind) + ' · осталось');
+    if (left != null) track.setAttribute('aria-valuenow', String(left));
     fill.style.width = `${left == null ? 0 : Math.min(100, Math.max(0, left))}%`;
     fill.style.backgroundColor = `var(${TONES[index % TONES.length]}, #8a8a8a)`;
     track.append(fill);
@@ -224,8 +256,11 @@
     const nameRow = el('div', 'cxp-acct-name-row');
     const plan = planLabel(account.planType);
     const title = account.label || account.email || account.id;
-    nameRow.append(el('span', 'cxp-acct-name', plan ? `${title} · ${plan}` : title));
-    if (context.threadId && account.id === context.pinnedId) nameRow.append(el('span', 'cxp-acct-badge', 'This chat'));
+    nameRow.append(el('span', 'cxp-acct-name', title));
+    if (plan) nameRow.append(el('span', 'cxp-acct-plan', plan));
+    nameRow.title = plan ? `${title} · ${plan}` : title;
+    if (context.threadId && account.id === context.pinnedId) nameRow.append(el('span', 'cxp-acct-badge', 'Закреплён'));
+    if (account.id === context.activeId) nameRow.append(el('span', 'cxp-acct-badge', 'Активен'));
     main.append(nameRow);
     if (account.email) main.append(el('span', 'cxp-acct-email', account.email));
 
@@ -248,6 +283,12 @@
       usage.append(context.viewMode === 'bars' ? makeUsageBar(entry, index) : makeUsageCard(entry));
     });
     if (usage.childElementCount) card.append(usage);
+    const label = status(account, usage.childElementCount > 0);
+    if (label) {
+      const notice = el('div', 'cxp-acct-status', label);
+      if (account.pause || account.usageError || account.usageRestricted) notice.dataset.warning = 'true';
+      card.append(notice);
+    }
     return card;
   }
 
@@ -315,10 +356,12 @@
     const signature = JSON.stringify({
       threadId,
       defaultId: view?.defaultAccountId ?? null,
+      activeId: view?.activeAccountId ?? null,
       storageError: view?.storageError ?? null,
+      protection: view?.protection,
       owner,
       viewMode,
-      accounts: accounts.map((account) => [account.id, account.label, account.email, account.planType, account.usedPercent, account.usageWindows, account.usageError]),
+      accounts: accounts.map((account) => [account.id, account.label, account.email, account.planType, account.usedPercent, account.usageWindows, account.usageError, account.pause, account.sessionUnavailable, account.usageRestricted]),
     });
     if (!force && signature === lastSignature) {
       positionPanel();
@@ -332,8 +375,28 @@
     if (view?.storageError) panel.append(el('div', 'cxp-accounts-error', 'Не удалось прочитать список аккаунтов. Сохранённые данные не изменены.'));
     else if (!accounts.length) panel.append(el('div', 'cxp-accounts-empty', 'Нет подключённых аккаунтов'));
     accounts.forEach((account, index) => {
-      panel.append(makeAccountCard(account, index, { threadId, pinnedId, defaultId, viewMode }));
+      panel.append(makeAccountCard(account, index, { threadId, pinnedId, defaultId, activeId: view?.activeAccountId, viewMode }));
     });
+    if (typeof view?.protection === 'boolean' && api.owl) {
+      const button = el('button', 'cxp-acct-vault', 'Шифрование аккаунтов');
+      button.type = 'button';
+      button.setAttribute('role', 'switch');
+      button.setAttribute('aria-checked', String(view.protection));
+      button.title = 'Защита списка аккаунтов через Связку ключей macOS';
+      button.append(el('span', '', view.protection ? 'Включено' : 'Выключено'));
+      button.addEventListener('pointerdown', event => event.stopPropagation());
+      button.addEventListener('click', async event => {
+        event.stopPropagation();
+        button.disabled = true;
+        try {
+          await api.owl('protect-accounts', !view.protection);
+          await refreshPanel(true);
+        } catch {
+          showError('Не удалось изменить шифрование. Проверьте доступ к Связке ключей.');
+        } finally { button.disabled = false; }
+      });
+      panel.append(button);
+    }
     positionPanel();
   }
 
@@ -382,14 +445,8 @@
     const api = globalThis.__codexpp;
     if (!api || !accountId) return;
     try {
-      const threadId = globalThis.__cxpActiveThreadId ?? null;
-      if (threadId) {
-        const result = await globalThis.__cxpPinThread?.(threadId, accountId);
-        if (!result) throw Error('Не удалось закрепить аккаунт');
-      } else {
-        const result = await globalThis.__cxpActivate?.(accountId);
-        if (!result) throw Error('Не удалось переключить аккаунт');
-      }
+      const result = await globalThis.__cxpActivate?.(accountId);
+      if (!result) throw Error('Не удалось переключить аккаунт');
       hidePanel();
       closeMenu();
     } catch (error) {
@@ -454,7 +511,7 @@
       if (firstRow) root.insertBefore(node, firstRow); else root.append(node);
     } else {
       const count = node.querySelector('.cxp-accounts-trigger-count');
-      if (count) count.textContent = String(rows.length);
+      if (count && count.textContent !== String(rows.length)) count.textContent = String(rows.length);
     }
     trigger = node;
   }

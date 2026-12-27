@@ -10,6 +10,7 @@ import { buildStreams, collectSourceUnpackedSets } from './apply.mjs';
 import { readIntegrity } from './mac-integrity.mjs';
 import patches from './patches/index.mjs';
 import { hosted } from './owl-host.mjs';
+import { executorSelector, patchLocalWork } from './owl-local-work.mjs';
 import { renderer } from './owl-renderer.mjs';
 import { updateWindowsIntegrityArchives } from './windows-integrity.mjs';
 const [srcApp, destApp] = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
@@ -44,8 +45,17 @@ const profiles = windowsLayout ? {
     },
   },
 } : {
+  '26.1218.51550': {
+    headerPicker: 'shared',
+    localWork: true,
+    hashes: {
+      'app.asar': '1239f6424b6b10fccfea89d68932b626e4f9b8039e7bdb0f8f111d3e13a83c30',
+      'webview.asar': 'a41488522e51d771d7a0352c05ffe0d45a593b0532eb2ae06e48bc573faa2edd',
+    },
+  },
   '26.1209.41427': {
     headerPicker: true,
+    localWork: true,
     hashes: {
       'app.asar': '5263f5ab0f2f08a8648e47b3b80adeada62d7718b75d894d4cca9b9044e5e86e',
       'webview.asar': 'a2f3c118a012a47870f97351c6d2375cdceff0c477a45e439a3bca4814cb11e1',
@@ -111,6 +121,7 @@ try {
           '\n;require(require("node:path").join(process.resourcesPath,"hub","owl.cjs")).register();',
       );
       hosted({ patch, find });
+      if (profile.localWork) patch(find('.vite/build', executorSelector), patchLocalWork);
       patch(
         build + 'preload.js',
         (s) =>

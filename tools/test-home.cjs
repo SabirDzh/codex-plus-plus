@@ -15,6 +15,15 @@ function fixture() {
   return { root, source, destination };
 }
 
+test('clean Mac install stays empty across activation and cannot overwrite a profile', () => {
+  const f = fixture();
+  const { initializeEmpty } = require('../hub/home.cjs');
+  initializeEmpty(f.destination);
+  initialize(f);
+  assert.deepEqual(fs.readdirSync(f.destination), ['.codexpp-home.json']);
+  assert.throws(() => initializeEmpty(f.destination), { code: 'EEXIST' });
+});
+
 test('provider selection and authentication writes cannot mutate the original home', () => {
   const f = fixture();
   initialize(f);

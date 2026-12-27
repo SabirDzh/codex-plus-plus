@@ -13,11 +13,22 @@ function fixture() {
   const sent = [];
   const pinned = new Map([['second', 'other']]);
   const port = new EventEmitter();
+  let resolveActivation;
+  function activate(threadId) {
+    return new Promise(resolve => {
+      resolveActivation = resolve;
+      port.emit('message', { data: { id: -1, op: 'activate-thread', args: [threadId] } });
+    });
+  }
   port.start = () => {};
-  port.postMessage = ({ id, op, args }) => {
+  port.postMessage = ({ id, op, args, value: response }) => {
+    if (id === -1) return resolveActivation(response);
     const [key, transient] = args;
     let value;
     switch (op) {
+      case 'route':
+        value = null;
+        break;
       case 'view':
         value = view;
         break;
@@ -30,8 +41,8 @@ function fixture() {
           : { accountId: view.defaultAccountId, owner, source: threadId ? 'route' : 'new', reassign: false };
         break;
       }
-      case 'target':
-        value = pinned.get(key) ?? view.defaultAccountId;
+      case 'can-activate':
+        value = true;
         break;
       case 'prepare':
         value = { ok: view.accounts.some((a) => a.id === key), credentials: { chatgptAccountId: key } };
@@ -87,6 +98,7 @@ function fixture() {
   });
   return {
     host,
+    activate,
     view,
     sent,
     client,
@@ -97,7 +109,8 @@ function fixture() {
 }
 
 test('Pinned account is used for one turn, overlapping account is blocked and default stays intact', async () => {
-  const { view, sent, client, end } = fixture();
+  const { view, sent, client, end, activate } = fixture();
+  assert.equal((await activate('second')).ok, true);
   await client.sendRequest('turn/start', { threadId: 'second' });
   assert.equal(view.activeAccountId, 'other');
   assert.equal(view.defaultAccountId, 'native');
@@ -105,23 +118,25 @@ test('Pinned account is used for one turn, overlapping account is blocked and de
   end('second');
   await tick();
   assert.equal(view.defaultAccountId, 'native');
-  // The next chat resolves its own owner/default, so the transient login follows it.
+  // Navigation selects the account before the next manager RPC.
+  assert.equal((await activate('first')).ok, true);
   await client.sendRequest('turn/start', { threadId: 'first' });
   assert.equal(view.activeAccountId, 'native');
   assert.deepEqual(sent, ['other', 'second', 'native', 'first']);
 });
 
 test('Unknown account or failed login cannot send the pinned message', async () => {
-  const { view, sent, client, connection } = fixture();
+  const { view, sent, client, connection, activate } = fixture();
   connection.sendAppServerRequest = async (method) =>
     method === 'account/read' ? { account: { type: 'chatgpt' } } : { type: 'rejected' };
-  await assert.rejects(client.sendRequest('turn/start', { threadId: 'second' }), /Unexpected/);
+  assert.match((await activate('second')).error, /Unexpected/);
+  await assert.rejects(client.sendRequest('turn/start', { threadId: 'second' }), /подписк/i);
   assert.equal(view.activeAccountId, 'native');
   assert.deepEqual(sent, []);
 });
 
 test('Durable WebSocket connection does not replace the local stdio engine', async () => {
-  const { host, view, sent, client } = fixture();
+  const { host, view, sent, client, activate } = fixture();
   host.connect({
     hostId: 'durable',
     options: { transport: { kind: 'websocket' } },
@@ -130,6 +145,7 @@ test('Durable WebSocket connection does not replace the local stdio engine', asy
       throw Error('durable connection must not receive account/login/start');
     },
   });
+  assert.equal((await activate('second')).ok, true);
   await client.sendRequest('turn/start', { threadId: 'second' });
   assert.equal(view.activeAccountId, 'other');
   assert.deepEqual(sent, ['other', 'second']);
@@ -141,4 +157,33 @@ test('Provider catalog extends the native engine list', async () => {
     (await client.sendRequest('model/list', {})).data.map((x) => x.model),
     ['native', 'cxp/example/mock'],
   );
+});
+
+test('durable Dot guards pending RPC and active turn without taking ownership of local stdio', async () => {
+  const { host, activate, pinned, sent } = fixture();
+  await tick();
+  const reply = Promise.withResolvers();
+  let notify;
+  const client = {
+    async sendRequest(method) {
+      sent.push(method);
+      if (method === 'thread/startAeon') return reply.promise;
+      return { ok: true };
+    },
+  };
+  host.install({
+    hostId: 'durable', requestClient: client,
+    addNotificationCallback(_, cb) { notify = cb; },
+  });
+  const create = client.sendRequest('thread/startAeon', {});
+  assert.equal((await activate('second')).busy, true);
+  reply.resolve({ thread: { id: 'dot' } });
+  await create;
+  await client.sendRequest('turn/start', { threadId: 'dot' });
+  assert.equal((await activate('second')).busy, true);
+  notify({ method: 'turn/completed', params: { threadId: 'dot', turn: { error: { codexErrorInfo: 'usageLimitExceeded' } } } });
+  assert.equal((await activate('second')).ok, true);
+  await assert.rejects(client.sendRequest('turn/start', { threadId: 'dot' }), /Dot/);
+  assert.equal(pinned.has('dot'), false);
+  assert.deepEqual(sent, ['thread/startAeon', 'turn/start', 'other']);
 });

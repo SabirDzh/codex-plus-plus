@@ -14,10 +14,12 @@ function sourceName(source) {
 function normalizeWindow(raw, source, { resetIsSeconds = false } = {}) {
   if (!raw || typeof raw !== "object") return null;
 
-  const usedPercent = finiteNumber(raw.usedPercent);
-  const rawReset = finiteNumber(resetIsSeconds ? raw.resetsAt : raw.resetAt ?? raw.resetsAt);
-  const resetAt = rawReset === null ? null : (resetIsSeconds ? rawReset * 1000 : rawReset > 1e11 ? rawReset : rawReset * 1000);
+  const percent = finiteNumber(raw.usedPercent);
+  const usedPercent = percent === null || percent < 0 ? null : Math.min(percent, 100);
+  const rawReset = finiteNumber(resetIsSeconds ? raw.resetsAt ?? raw.resetAt : raw.resetAt ?? raw.resetsAt);
+  const resetAt = rawReset === null ? null : (rawReset > 1e11 ? rawReset : rawReset * 1000);
   const windowMins = finiteNumber(raw.windowDurationMins ?? raw.windowMins);
+  if (usedPercent === null && resetAt === null && windowMins === null) return null;
 
   return {
     source: sourceName(source),
@@ -68,6 +70,26 @@ function normalizeRateLimits(rateLimits) {
   ]);
 }
 
+// Different app-server versions provide either a compatibility snapshot
+// or separate meters. Do not mix model-specific limits into the Codex plan.
+function fromServer(response) {
+  // Null means the service did not report its decision. An update that
+  // omits the decision must not revoke a previously reported restriction.
+  const permissions = {};
+  if (typeof response?.ordinaryUsageAllowed === 'boolean')
+    permissions.ordinaryUsageAllowed = response.ordinaryUsageAllowed;
+  for (const raw of [response?.rateLimitsByLimitId?.codex, response?.rateLimits]) {
+    if (!raw || (raw.limitId && raw.limitId !== "codex")) continue;
+    if (typeof raw.spendControlReached === 'boolean' && permissions.spendControlReached === undefined)
+      permissions.spendControlReached = raw.spendControlReached;
+    const snapshot = normalizeRateLimits(raw);
+    const { fiveHour, weekly, other } = snapshot.usageWindows;
+    if ([fiveHour, weekly, ...other].some(w => w?.usedPercent != null)) return { ...snapshot, ...permissions };
+  }
+  if (permissions.ordinaryUsageAllowed === false || permissions.spendControlReached === true) return permissions;
+  return null;
+}
+
 function normalizeStoredUsageWindows(raw) {
   if (!raw || typeof raw !== "object") return null;
 
@@ -107,6 +129,7 @@ module.exports = {
   classifyWindow,
   normalizeWindow,
   normalizeRateLimits,
+  fromServer,
   normalizeStoredUsageWindows,
   usageWindowsForAccount,
   emptyUsage

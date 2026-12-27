@@ -48,7 +48,7 @@ for(const mode of ['missing','loginFailure']){
 }
 console.log('Account isolation: failed credentials/login, atomic commit, simultaneous different-account rejection, same-account parallel turns, duplicate-turn guard, manual-switch guard, pin persistence and default restoration passed');
 {
-  const state={activeAccountId:'a',defaultAccountId:'a'},store={findAccount:id=>['a','b'].includes(id)?{id}:null,setActive:id=>{state.activeAccountId=id},setPreferred:id=>{state.defaultAccountId=id},publicView:()=>({...state})};
+  const state={activeAccountId:'a',defaultAccountId:'a'},store={findAccount:id=>['a','b'].includes(id)?{id}:null,setActive:(id,preferred)=>{state.activeAccountId=id;if(preferred)state.defaultAccountId=id},publicView:()=>({...state})};
   const context={module:{exports:{}},require:name=>name==='node:path'?{}:name==='./store.cjs'?store:name==='./native.cjs'?{}:{credentialsFor:async id=>id==='b'?{chatgptAccountId:id}:null}};
   vm.runInNewContext(fs.readFileSync(new URL('../hub/accounts.cjs',import.meta.url),'utf8'),context);
   const api=context.module.exports;

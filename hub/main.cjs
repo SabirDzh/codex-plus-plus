@@ -1,4 +1,4 @@
-const { ipcMain } = require("electron");
+const ipcMain = require("./trusted-ipc.cjs").restrict(require("electron").ipcMain);
 const store = require("./store.cjs");
 const tokens = require("./tokens.cjs");
 const login = require("./login.cjs");
@@ -6,6 +6,7 @@ const usage = require("./usage.cjs");
 const accounts = require("./accounts.cjs");
 const profile = require("./profile.cjs");
 const routing = require("./routing.cjs");
+const requestGuard = require("./request-guard.cjs");
 require("./provider-main.cjs");
 
 function guard(label, handler) {
@@ -23,7 +24,7 @@ ipcMain.handle("codexpp:auth-refresh", async (_event, hostId, params) => {
   try {
     return await tokens.tokenForHost(hostId, params);
   } catch (err) {
-    console.error("==> codexpp token refresh failed:", err.message);
+    console.error("==> codexpp token refresh failed");
     return null;
   }
 });
@@ -56,6 +57,8 @@ ipcMain.handle("codexpp:logout-commit", (_event, accountId, nextId) =>
 );
 
 ipcMain.handle("codexpp:assign", (_event, hostId, accountId) => {
+  if (!routing.validKey(hostId) || (accountId !== null && !store.findAccount(accountId)))
+    throw Error("Invalid host or account");
   const data = store.read();
   if (accountId === null) delete data.assignments[hostId];
   else data.assignments[hostId] = accountId;
@@ -114,8 +117,10 @@ async function fetchCombinedProfile(force = false) {
         Accept: "application/json"
       };
 
-      const res = await fetch(PROFILE_ENDPOINT, { method: "GET", headers });
+      const res = await fetch(PROFILE_ENDPOINT, { method: "GET", headers,
+        redirect: "error", signal: AbortSignal.timeout(15000) });
       if (!res.ok) {
+        store.pauseRequests(acc, requestGuard.classify(res));
         hasFailed = true;
         continue;
       }
@@ -127,7 +132,7 @@ async function fetchCombinedProfile(force = false) {
         hasFailed = true;
       }
     } catch (err) {
-      console.error(`==> codexpp profile fetch failed for ${acc.id}:`, err.message);
+      console.error("==> codexpp profile fetch failed");
       hasFailed = true;
     }
   }
@@ -152,39 +157,48 @@ ipcMain.handle("codexpp:combined-profile", async (_event, force) => {
   }
 });
 
+function routingView(data) {
+  return {
+    version: data.version ?? 1,
+    threadOwner: data.manualPins,
+    learnedIneligible: data.learnedIneligible ?? {},
+    autoRoute: data.autoRoute !== false,
+    activeAccountId: store.activeAccountId()
+  };
+}
+
 ipcMain.on("codexpp:routing-view", (event) => {
   try {
-    const data = routing.read();
-    event.returnValue = {
-      version: data.version ?? 1,
-      threadOwner: data.threadOwner ?? {},
-      learnedIneligible: data.learnedIneligible ?? {},
-      autoRoute: data.autoRoute !== false,
-      activeAccountId: store.activeAccountId()
-    };
+    event.returnValue = routingView(routing.read());
   } catch (err) {
     console.error("==> codexpp routing-view error:", err.message);
-    event.returnValue = { version: 1, threadOwner: {}, learnedIneligible: {}, autoRoute: true, activeAccountId: null };
+    event.returnValue = { version: 1, threadOwner: {}, learnedIneligible: {}, autoRoute: false, activeAccountId: null };
   }
 });
 
 ipcMain.handle("codexpp:routing-set-auto", (_event, enabled) => {
-  return routing.setAutoRoute(enabled);
+  if (typeof enabled !== "boolean") throw Error("Expected a routing mode");
+  return routingView(routing.setAutoRoute(enabled));
 });
 
 ipcMain.handle("codexpp:routing-learn-owner", (_event, threadId, accountId) => {
-  return routing.learnThreadOwner(threadId, accountId);
+  const account = store.findAccount(accountId);
+  if (!account?.accountId) throw Error("Unknown account");
+  return routingView(routing.learnThreadOwner(threadId, accountId, false, account.accountId));
 });
 
 ipcMain.handle("codexpp:routing-forget-owner", (_event, threadId) => {
-  return routing.forgetThreadOwner(threadId);
+  return routingView(routing.forgetThreadOwner(threadId));
 });
 
 ipcMain.handle("codexpp:routing-suggest", async (_event, excluded) => {
   try {
     const list = store.accounts();
     const learned = routing.read().learnedIneligible;
-    return routing.chooseAccount(list, excluded, learned);
+    const choice = routing.chooseAccount(list, excluded, learned);
+    if (!choice) return null;
+    const account = store.publicView().accounts.find(a => a.id === choice.accountId);
+    return account ? { accountId: account.id, account, reason: choice.reason } : null;
   } catch (err) {
     console.error("==> codexpp routing-suggest error:", err.message);
     return null;
@@ -192,20 +206,15 @@ ipcMain.handle("codexpp:routing-suggest", async (_event, excluded) => {
 });
 
 ipcMain.handle("codexpp:routing-mark-ineligible", (_event, accountId, reason) => {
-  return routing.markIneligible(accountId, reason);
+  return routingView(routing.markIneligible(accountId, reason));
 });
 
 ipcMain.handle("codexpp:routing-clear-ineligible", (_event, accountId) => {
-  return routing.clearIneligible(accountId);
+  return routingView(routing.clearIneligible(accountId));
 });
 
-try {
-  store.setActive(null);
-} catch (error) {
-  if (error.code !== "CODEXPP_ACCOUNT_STORE_UNREADABLE") throw error;
-  // Leave the account store intact and the rest of the app available.
-  console.warn("==> codexpp:", error.message);
-}
+// Owl restores the last selected identity over its private port. Clearing it
+// here would undo a user selection or failover at every process restart.
 // Usage is refreshed lazily (profile menu / turn routing), so startup does not
 // spawn a second app-server and plugin sync while the UI is loading.
 

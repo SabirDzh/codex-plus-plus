@@ -2,7 +2,7 @@ const { app, BrowserWindow, ipcMain } = require("electron");
 const providers = require("./providers.cjs");
 const gateway = require("./provider-gateway.cjs");
 const accounts = require("./store.cjs");
-function trusted(event) {return event.senderFrame === event.sender.mainFrame && (event.senderFrame?.url??'').startsWith('app://');}
+const { trusted } = require("./trusted-ipc.cjs");
 function changed() {
   for (const w of BrowserWindow.getAllWindows())
     if (!w.isDestroyed()) w.webContents.send("codexpp:providers-changed");

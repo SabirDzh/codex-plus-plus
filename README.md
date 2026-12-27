@@ -1,6 +1,18 @@
 # Codex++
 
-> **macOS · ChatGPT 26.1209.41427 / 26.1215.40051 · Windows · ChatGPT 26.1215 (x64, Store 2850.0 и 4371.0)**
+## Установка на Mac
+
+Для Mac с Apple Silicon и macOS 14+ скачайте [**CodexPP-macOS.zip**](https://github.com/SabirDzh/codex-plus-plus/releases/latest/download/CodexPP-macOS.zip), распакуйте его и откройте **Install.command**. Или выполните в Терминале одну команду.
+
+```bash
+curl -qfsSL https://github.com/SabirDzh/codex-plus-plus/releases/latest/download/install.sh | /bin/bash
+```
+
+Команда запускает [сценарий](install/mac/download-release.sh) из [последнего релиза](https://github.com/SabirDzh/codex-plus-plus/releases/latest). Установщик проверяет подписи и контрольные суммы, при необходимости получает официальный образ от OpenAI и открывает готовое приложение из `~/Applications`. Войдите в свой аккаунт. Профиль создаётся пустым, существующие данные сохраняются. Установка Xcode, npm и отдельный запуск ChatGPT не требуются.
+
+[Совместимость и устранение проблем](install/mac/friend.md) · [Пауза задач, пул подписок и Dots](README-26.1209.md)
+
+> **macOS · ChatGPT 26.1209.41427 / 26.1215.40051 / 26.1218.51550 · Windows · ChatGPT 26.1215 (x64, Store 2850.0 и 4371.0)**
 > Для этой локальной сборки см. [установку, проверку и ограничения](README-26.1209.md).
 > Для Windows 10/11 см. [сборку 26.1215 и пределы проверки](docs/windows-10-11-26.1215.md).
 > Разбор смены подписки без рестарта и Dots: [исходники, логи, варианты исправления](docs/dots-and-runtime-switch.md).

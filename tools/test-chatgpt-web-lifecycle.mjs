@@ -134,17 +134,20 @@ test("standard MCP ping is liveness only and does not require a broker nonce", a
 });
 
 test("MCP ping reaches the live broker nonce endpoint", async () => {
+  // macOS TMPDIR plus a UUID can exceed the Unix socket path limit.
+  const dir = process.platform === "win32" ? null : fs.mkdtempSync(path.join(os.tmpdir(), "cxp-"));
   const target = process.platform === "win32"
     ? `\\\\.\\pipe\\codexpp-web-test-${crypto.randomUUID()}`
-    : path.join(os.tmpdir(), `codexpp-web-test-${crypto.randomUUID()}.sock`);
-  await brokerSocket.start(target);
+    : path.join(dir, "test.sock");
   try {
+    await brokerSocket.start(target);
     const probe = await mcp.probeBroker(target, "broker-nonce", { timeoutMs: 1_000 });
     assert.equal(probe.schemaVersion, 2);
     assert.equal(probe.nonce, "broker-nonce");
     assert.match(probe.instanceId, /^[a-f0-9]{32}$/);
   } finally {
     await brokerSocket.stop();
+    if (dir) fs.rmSync(dir, { recursive: true, force: true });
   }
 });
 

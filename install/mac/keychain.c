@@ -18,8 +18,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef CODEXPP_WORK_ID
+#define DEFAULT_SERVICE "CodexPP Local Work"
+#define ACCOUNT "CodexPP installation"
+#define LABEL "Codex++ Local Work installation ID"
+#else
 #define DEFAULT_SERVICE "CodexPP Safe Storage"
 #define ACCOUNT "CodexPP provider secrets"
+#define LABEL "Codex++ provider secrets master key"
+#endif
 #define MAX_SECRET 4096
 
 static CFMutableDictionaryRef query(const char *service) {
@@ -65,7 +72,7 @@ static int set(const char *service) {
   memset(buffer, 0, sizeof buffer);
   CFMutableDictionaryRef q = query(service);
   CFDictionarySetValue(q, kSecValueData, data);
-  CFDictionarySetValue(q, kSecAttrLabel, CFSTR("Codex++ provider secrets master key"));
+  CFDictionarySetValue(q, kSecAttrLabel, CFSTR(LABEL));
   OSStatus status = SecItemAdd(q, NULL);
   CFRelease(q);
   CFRelease(data);

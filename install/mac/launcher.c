@@ -27,6 +27,15 @@ int main(int argc, char *argv[]) {
   if (snprintf(target, sizeof(target), "%s/%s", self, REAL_EXEC) >= (int)sizeof(target)) return 1;
 
   const char *data_dir = USER_DATA_DIR;
+#ifdef CODEXPP_PORTABLE
+  // The same release launcher works for every user on the receiving Mac.
+  char profile[PATH_MAX];
+  const char *home = getenv("HOME");
+  if (!home || home[0] != '/') return 1;
+  int len = snprintf(profile, sizeof(profile), "%s/Library/Application Support/CodexPP", home);
+  if (len < 0 || (size_t)len >= sizeof(profile)) return 1;
+  data_dir = profile;
+#endif
   int extra = (data_dir[0] != '\0') ? 1 : 0;
 
   char **args = calloc((size_t)argc + (size_t)extra + 1, sizeof(char *));

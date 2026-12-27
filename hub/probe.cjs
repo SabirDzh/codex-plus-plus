@@ -4,10 +4,11 @@ const path = require("node:path");
 const { spawn } = require("node:child_process");
 
 const { codexBinary } = require("./login.cjs");
-const { normalizeRateLimits } = require("./rate-limits.cjs");
+const { fromServer } = require("./rate-limits.cjs");
+const guard = require("./request-guard.cjs");
 
 const REQUEST_TIMEOUT_MS = 30_000;
-const MAX_PARALLEL_PROBES = 4;
+const MAX_PARALLEL_PROBES = 2;
 // The probe needs only auth + rate-limit RPCs. Without this minimal config a
 // disposable CODEX_HOME initializes plugins and runs `git fetch
 // https://github.com/openai/plugins.git` on every quota refresh.
@@ -44,7 +45,7 @@ function open({ disablePlugins = true } = {}) {
       if (waiter) {
         pending.delete(message.id);
         clearTimeout(waiter.timer);
-        if (message.error) waiter.reject(new Error(`${waiter.method}: ${message.error.message ?? "request failed"}`));
+        if (message.error) waiter.reject(Object.assign(new Error("Quota probe failed"), { signal: guard.classify(message.error) }));
         else waiter.resolve(message.result);
       }
     }
@@ -130,10 +131,14 @@ async function readAccount(entry, { disablePlugins = true } = {}) {
     stage = "account";
     const account = await session.send("account/read", { refreshToken: false });
     const limits = await session.send("account/rateLimits/read", {});
+    if (limits?.accountId != null && limits.accountId !== entry.accountId)
+      throw Error("Quota measurement belongs to a different account");
+    const snapshot = fromServer(limits);
+    if (!snapshot) throw Error("No usable Codex usage measurement");
     return {
       email: account?.account?.email ?? null,
       planType: account?.account?.planType ?? entry.planType ?? null,
-      ...normalizeRateLimits(limits?.rateLimits),
+      ...snapshot,
       usageAt: Date.now()
     };
   } catch (error) {
@@ -148,23 +153,25 @@ async function readOne(entry) {
   try {
     return await readAccount(entry, { disablePlugins: true });
   } catch (firstError) {
+    if (firstError?.signal) return { failure: firstError.signal };
     // If a future Codex release rejects/removes the optional `plugins` feature
     // key, the process fails before initialize. Retry once without the override
     // instead of breaking quota refresh. Login/rate-limit errors are not retried.
     if (firstError?.probeStage !== "start" && firstError?.probeStage !== "initialize") {
-      console.error(`==> codexpp could not read usage (${entry.id}):`, firstError.message);
+      console.error("==> codexpp could not read usage");
       return null;
     }
     try {
       return await readAccount(entry, { disablePlugins: false });
     } catch (error) {
-      console.error(`==> codexpp could not read usage (${entry.id}):`, error.message);
+      if (error?.signal) return { failure: error.signal };
+      console.error("==> codexpp could not read usage");
       return null;
     }
   }
 }
 
-async function readUsage(credentials) {
+async function readUsage(credentials, { shouldProbe, onFailure } = {}) {
   if (credentials.length === 0) return new Map();
 
   const results = new Map();
@@ -177,7 +184,9 @@ async function readUsage(credentials) {
     async () => {
       while (cursor < credentials.length) {
         const entry = credentials[cursor++];
+        if (shouldProbe && !shouldProbe(entry)) continue;
         const result = await readOne(entry);
+        if (result?.failure) onFailure?.(entry, result.failure);
         if (result) results.set(entry.id, result);
       }
     }

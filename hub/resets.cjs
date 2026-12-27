@@ -1,5 +1,6 @@
 const store = require("./store.cjs");
 const tokens = require("./tokens.cjs");
+const guard = require("./request-guard.cjs");
 
 const CACHE_TTL_MS = 5 * 60 * 1000; // 5 minutes
 const ERROR_CACHE_TTL_MS = 1 * 60 * 1000; // 1 minute
@@ -34,7 +35,7 @@ async function creditsFor(accountId, { force = false, fetchImpl } = {}) {
 
   const cached = cache.get(accountId);
   const now = Date.now();
-  if (!force && cached) {
+  if (!force && cached && cached.owner === account.accountId) {
     if (cached.error && now - cached.timestamp < ERROR_CACHE_TTL_MS) {
       throw new Error(cached.error);
     }
@@ -43,14 +44,15 @@ async function creditsFor(accountId, { force = false, fetchImpl } = {}) {
     }
   }
 
-  if (!inFlight.has(accountId)) {
+  const key = JSON.stringify([accountId, account.accountId]);
+  if (!inFlight.has(key)) {
     inFlight.set(
-      accountId,
+      key,
       (async () => {
         try {
           const accessToken = await tokens.accessTokenFor(account);
           if (!accessToken) {
-            throw new Error(`no access token available for account ${accountId}`);
+            throw new Error("Sign in again before checking credits");
           }
 
           const headers = {
@@ -65,27 +67,32 @@ async function creditsFor(accountId, { force = false, fetchImpl } = {}) {
           const f = fetchImpl || getFetch();
           const response = await f(ENDPOINT_CREDITS, {
             method: "GET",
+            redirect: "error", signal: AbortSignal.timeout(15000),
             headers
           });
 
           if (!response.ok) {
+            store.pauseRequests(account, guard.classify(response));
             throw new Error(`wham credits fetch failed: HTTP ${response.status}`);
           }
 
           const data = await response.json();
-          cache.set(accountId, { timestamp: Date.now(), data, error: null });
+          if (store.findAccount(accountId)?.accountId !== account.accountId) throw Error("Account changed");
+          cache.set(accountId, { owner: account.accountId, timestamp: Date.now(), data, error: null });
           return data;
         } catch (err) {
-          cache.set(accountId, { timestamp: Date.now(), data: null, error: err.message });
-          throw err;
+          const error = "Unable to check reset credits";
+          if (store.findAccount(accountId)?.accountId === account.accountId)
+            cache.set(accountId, { owner: account.accountId, timestamp: Date.now(), data: null, error });
+          throw Error(error);
         } finally {
-          inFlight.delete(accountId);
+          inFlight.delete(key);
         }
       })()
     );
   }
 
-  return inFlight.get(accountId);
+  return inFlight.get(key);
 }
 
 async function consumeCredit(accountId, creditId, redeemRequestId, { fetchImpl } = {}) {
@@ -103,8 +110,8 @@ async function consumeCredit(accountId, creditId, redeemRequestId, { fetchImpl }
   }
 
   const accessToken = await tokens.accessTokenFor(account);
-  if (!accessToken) {
-    throw new Error(`no access token available for account ${accountId}`);
+  if (!accessToken || store.findAccount(accountId)?.accountId !== account.accountId) {
+    throw new Error("Sign in again before using credits");
   }
 
   const headers = {
@@ -120,6 +127,7 @@ async function consumeCredit(accountId, creditId, redeemRequestId, { fetchImpl }
   const f = fetchImpl || getFetch();
   const response = await f(ENDPOINT_CONSUME, {
     method: "POST",
+    redirect: "error", signal: AbortSignal.timeout(15000),
     headers,
     body: JSON.stringify({
       credit_id: creditId,
@@ -128,6 +136,7 @@ async function consumeCredit(accountId, creditId, redeemRequestId, { fetchImpl }
   });
 
   if (!response.ok) {
+    store.pauseRequests(account, guard.classify(response));
     throw new Error(`wham consume credit failed: HTTP ${response.status}`);
   }
 

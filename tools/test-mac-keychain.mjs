@@ -6,13 +6,14 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { createRequire } from "node:module";
+import { fileURLToPath } from "node:url";
 
 if (process.platform !== "darwin") {
   console.log("macOS keychain: skipped on " + process.platform);
   process.exit(0);
 }
 
-const repo = path.dirname(path.dirname(new URL(import.meta.url).pathname));
+const repo = fileURLToPath(new URL("../", import.meta.url));
 const work = fs.mkdtempSync(path.join(os.tmpdir(), "cxp-keychain-"));
 const helper = path.join(work, "codexpp-keychain");
 execFileSync("clang", ["-O2", "-Wall", "-Wextra", "-framework", "Security", "-framework", "CoreFoundation",
@@ -47,6 +48,33 @@ try {
   // A fresh process must read the same master key back from the keychain.
   secrets.resetForTests();
   assert.equal(secrets.decryptString(a), plain, "master key survives the in-memory cache reset");
+  process.env.USER_DATA_DIR = work;
+  process.env.CODEX_HOME = path.join(work, 'isolated-home');
+  const store = createRequire(import.meta.url)("../hub/store.cjs");
+  const account = { id: 'alpha', accountId: 'owner', accessToken: 'fixture-access', refreshToken: 'fixture-refresh' };
+  store.write({ accounts: [account], activeAccountId: 'alpha', extra: 'retained' });
+  assert.equal(store.setProtection(true).protection, true);
+  const file = store.storePath();
+  const sealed = fs.readFileSync(file, 'utf8');
+  assert.equal(sealed.includes('fixture-'), false);
+  assert.equal(JSON.parse(sealed).version, 2);
+  secrets.resetForTests();
+  assert.equal(store.findAccount('alpha').refreshToken === account.refreshToken, true);
+  store.updateAccount('alpha', { usedPercent: 12 });
+  assert.equal(fs.readFileSync(file, 'utf8').includes('fixture-'), false);
+  const broken = JSON.parse(sealed);
+  const raw = Buffer.from(broken.sealed, 'base64');
+  raw[raw.length - 1] ^= 1;
+  broken.sealed = raw.toString('base64');
+  fs.writeFileSync(file, JSON.stringify(broken));
+  assert.throws(() => store.setProtection(false), { code: 'CODEXPP_ACCOUNT_STORE_UNREADABLE' });
+  assert.throws(() => store.setActive('alpha'), { code: 'CODEXPP_ACCOUNT_STORE_UNREADABLE' });
+  assert.equal(fs.readFileSync(file, 'utf8') === JSON.stringify(broken), true);
+  fs.writeFileSync(file, sealed);
+  assert.equal(store.setProtection(false).protection, false);
+  assert.equal(store.read().extra, 'retained');
+  assert.equal(store.findAccount('alpha').accessToken === account.accessToken, true);
+  console.log("Account list encryption: opt-in, relaunch, update, tamper rejection and opt-out passed");
   console.log("macOS keychain: helper build, add-only master key, AES-GCM round trip, tamper and format rejection passed");
 } finally {
   run("delete");

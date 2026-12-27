@@ -127,6 +127,14 @@ function dataDirectory(argv = process.argv, env = process.env) {
     : path.join(os.homedir(), 'Library', 'Application Support', 'CodexPP')));
 }
 
+// A portable installer never imports the machine's existing CLI credentials.
+function initializeEmpty(destination) {
+  fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
+  fs.mkdirSync(destination, { mode: 0o700 });
+  fs.writeFileSync(path.join(destination, marker), '{"version":1,"imported":false}\n',
+    { flag: 'wx', mode: 0o600 });
+}
+
 function activate() {
   const data = dataDirectory();
   const destination = path.join(data, 'codex-home');
@@ -139,11 +147,13 @@ function activate() {
   return destination;
 }
 
-module.exports = { initialize, activate, dataDirectory, assertSeparate };
+module.exports = { initialize, initializeEmpty, activate, dataDirectory, assertSeparate };
 
 if (require.main === module) {
   const data = process.argv[2];
   if (!data) throw Error('Usage: node hub/home.cjs <user-data-dir>');
-  initialize({ destination: path.join(path.resolve(data), 'codex-home') });
+  const destination = path.join(path.resolve(data), 'codex-home');
+  if (process.argv[3] === '--empty') initializeEmpty(destination);
+  else initialize({ destination });
   console.log('Codex++ private home is ready.');
 }

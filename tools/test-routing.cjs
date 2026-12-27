@@ -208,7 +208,7 @@ if (process.platform === "win32") {
 }
 
 // Proof of atomic write in code
-const sourceCode = fs.readFileSync(path.join(__dirname, "../hub/routing.cjs"), "utf8");
+const sourceCode = fs.readFileSync(path.join(__dirname, "../hub/private-json.cjs"), "utf8");
 const hasAtomicTmp = sourceCode.includes(".tmp") && sourceCode.includes("renameSync");
 assertTruthy("T4: tmp+renameSync atomic write structure present in code", hasAtomicTmp);
 

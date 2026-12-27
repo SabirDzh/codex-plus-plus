@@ -65,7 +65,7 @@ function reactNamespace(source) {
   throw new Error("react namespace not found");
 }
 
-export function block({ jsx, menu, item, react }) {
+export function block({ jsx, menu, item, react, poolRow }) {
   const icon = (path, vb) =>
     `function _cxpIcon(_p){` +
     `return(0,${jsx}.jsx)(\`svg\`,{className:_p.className,viewBox:\`${vb || "0 0 20 20"}\`,fill:\`none\`,` +
@@ -83,6 +83,7 @@ export function block({ jsx, menu, item, react }) {
     // Non-Radix row: clicking toggles auto-route WITHOUT closing the menu
     // (stops pointer/mouse/click so Radix never sees an item activation),
     // and shows a native tooltip explaining the control on hover.
+    ...(poolRow ? [poolRow({ name: AUTOROW, react, jsx, icon: ROUTE })] : [
     `function ${AUTOROW}(_p){`,
     `const[_hov,_setHov]=(0,${react}.useState)(!1);`,
     `return(0,${jsx}.jsx)(\`div\`,{`,
@@ -98,6 +99,7 @@ export function block({ jsx, menu, item, react }) {
     `(0,${jsx}.jsx)(\`span\`,{className:\`flex-1\`,children:\`Automatic routing\`}),`,
     `(0,${jsx}.jsx)(\`span\`,{className:\`whitespace-nowrap text-codex-description\`,children:_p.autoRoute?\`On\`:\`Off\`})`,
     `]},\`cxp-auto-route\`)}`,
+    ]),
 
     `function ${VIEWROW}(_p){`,
     `const _stop=(e)=>e.stopPropagation();`,
@@ -191,11 +193,15 @@ export function block({ jsx, menu, item, react }) {
     "const _apply=_v=>{if(_v)_setView(_v)};",
     "const _threadId=globalThis.__cxpActiveThreadId??null;",
     "const _pinnedId=_threadId?_routing?.threadOwner?.[_threadId]??null:null;",
-    "const _defaultId=_view?.defaultAccountId??_view?.activeAccountId??null;",
-    "const _pick=_id=>{Promise.resolve(_threadId?globalThis.__cxpPinThread?.(_threadId,_id):globalThis.__cxpActivate?.(_id)).then(_v=>{_apply(_v);if(_v&&_threadId)_setRouting(_r=>({..._r,threadOwner:{...(_r?.threadOwner??{}),[_threadId]:_id}}))}).catch(()=>{})};",
+    poolRow ? "const _defaultId=_view?.activeAccountId??_view?.defaultAccountId??null;" :
+      "const _defaultId=_view?.defaultAccountId??_view?.activeAccountId??null;",
+    poolRow ? "const _pick=_id=>{Promise.resolve(globalThis.__cxpActivate?.(_id)).then(_apply).catch(()=>{})};" :
+      "const _pick=_id=>{Promise.resolve(_threadId?globalThis.__cxpPinThread?.(_threadId,_id):globalThis.__cxpActivate?.(_id)).then(_v=>{_apply(_v);if(_v&&_threadId)_setRouting(_r=>({..._r,threadOwner:{...(_r?.threadOwner??{}),[_threadId]:_id}}))}).catch(()=>{})};",
     "const _signOut=_id=>{Promise.resolve(globalThis.__cxpSignOut?.(_id)).then(_apply).catch(()=>{})};",
     "const _autoRoute=_routing?.autoRoute!==!1;",
-    "const _toggleAutoRoute=()=>{const _next=!_autoRoute;_api?.setAutoRoute?.(_next);_setRouting(_r=>({..._r,autoRoute:_next}))};",
+    poolRow
+      ? "const _toggleAutoRoute=async _next=>{const _saved=await _api.setAutoRoute(_next);if(_saved?.autoRoute!==_next)throw Error('Pool setting was not saved');_setRouting(_saved);globalThis.dispatchEvent(new Event('cxp-pool-changed'))};"
+      : "const _toggleAutoRoute=()=>{const _next=!_autoRoute;_api?.setAutoRoute?.(_next);_setRouting(_r=>({..._r,autoRoute:_next}))};",
     "const _changeUsageView=_next=>{const _safe=_next===`bars`?`bars`:`cards`;try{localStorage.setItem(_cxpViewKey,_safe)}catch{};_setUsageView(_safe)};",
 
     "const _activeAcc=_accounts.find(_a=>_a.id===_defaultId);",
@@ -213,11 +219,12 @@ export function block({ jsx, menu, item, react }) {
     `?(0,${jsx}.jsx)(\`span\`,{className:\`whitespace-nowrap text-codex-description\`,children:\`\${Math.round(_known.reduce((_s,_e)=>_s+_e.w*_e.left,0)/_known.reduce((_s,_e)=>_s+_e.w,0))}%\`}):null;`,
     "const _summary=_accounts.length>1",
     `?(0,${jsx}.jsx)(${item},{disabled:!0,LeftIcon:${GAUGE},`,
-    "SubText:`${_accounts.length} connected subscriptions`+(_threadId?` · pick one for this chat only`:``),rightIcon:_total,",
+    poolRow ? "SubText:`Подключено подписок · ${_accounts.length}`,rightIcon:_total," :
+      "SubText:`${_accounts.length} connected subscriptions`+(_threadId?` · pick one for this chat only`:``),rightIcon:_total,",
     "children:`Usage remaining`},`cxp-summary`)",
     ":_props.usage??null;",
 
-    `const _autoRow=(0,${jsx}.jsx)(${AUTOROW},{autoRoute:_autoRoute,onToggle:_toggleAutoRoute});`,
+    `const _autoRow=(0,${jsx}.jsx)(${AUTOROW},{autoRoute:_autoRoute,onToggle:_toggleAutoRoute${poolRow ? ',accounts:_accounts' : ''}});`,
     `const _viewRow=(0,${jsx}.jsx)(${VIEWROW},{value:_usageView,onChange:_changeUsageView});`,
 
     "_rows.push(",

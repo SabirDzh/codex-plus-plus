@@ -15,14 +15,16 @@ test('revoked accounts do not block valid quotas, and old percentages are not pr
    probe.readUsage=async credentials=>{probed=credentials.map(c=>c.id);return new Map([['good',{usedPercent:13,usageAt:Date.now(),usageWindows:{weekly:{usedPercent:13,windowMins:10080,resetAt:Date.now()+1000}}}]])};
    const view=await usage.refreshAll({force:true});
    assert.deepEqual(probed,['good']);
+   assert.equal(store.findAccount('bad').sessionUnavailable, true);
    assert.equal(view.accounts.find(a=>a.id==='good').usedPercent,13);
    assert.equal(view.accounts.find(a=>a.id==='good').usageError,null);
    const bad=view.accounts.find(a=>a.id==='bad');assert.equal(bad.usedPercent,null);assert.match(bad.usageError,/Sign in again/);assert.equal(JSON.stringify(view).includes('private refresh error'),false);
    tokens.accessTokenFor=async()=> 'fixture-only';
    probe.readUsage=async()=>new Map([['bad',{usedPercent:20,windowMins:10080,usageAt:Date.now()}]]);
    const restored=await usage.refreshAll({force:true});
+   assert.equal(store.findAccount('bad').sessionUnavailable, false);
    assert.equal(restored.accounts.find(a=>a.id==='bad').usageError,null);
-   assert.equal(restored.accounts.find(a=>a.id==='good').usedPercent,null);
+   assert.equal(restored.accounts.find(a=>a.id==='good').usedPercent,13, 'a failed probe preserves the last reading');
    assert.match(restored.accounts.find(a=>a.id==='good').usageError,/Unable to fetch usage/);
   }
  }finally{tokens.accessTokenFor=originalToken;probe.readUsage=originalProbe}

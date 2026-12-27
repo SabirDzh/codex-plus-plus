@@ -3,6 +3,7 @@ const os = require("node:os");
 const path = require("node:path");
 
 const { decodeClaims, authClaims } = require("./claims.cjs");
+const { writePrivateJSON } = require("./private-json.cjs");
 
 const NATIVE_ID = "native";
 
@@ -42,17 +43,17 @@ function read() {
   };
 }
 
-function writeTokens({ accessToken, refreshToken }) {
+function writeTokens({ accessToken, refreshToken }, baseline) {
   const target = authPath();
   const auth = JSON.parse(fs.readFileSync(target, "utf8"));
+  if (baseline && (auth.tokens?.access_token !== baseline.accessToken ||
+      auth.tokens?.refresh_token !== baseline.refreshToken)) return null;
   auth.tokens = {
     ...auth.tokens,
     access_token: accessToken,
     refresh_token: refreshToken ?? auth.tokens.refresh_token
   };
-  const temp = `${target}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(auth, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(temp, target);
+  writePrivateJSON(target, auth);
   return read();
 }
 

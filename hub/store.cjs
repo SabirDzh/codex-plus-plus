@@ -3,6 +3,8 @@ const os = require("node:os");
 const path = require("node:path");
 
 const native = require("./native.cjs");
+const { writePrivateJSON } = require("./private-json.cjs");
+const guard = require("./request-guard.cjs");
 const { weightFor } = require("./weights.cjs");
 const { usageWindowsForAccount } = require("./rate-limits.cjs");
 
@@ -49,7 +51,19 @@ function read() {
     throw storageError();
   }
   let data;
-  try { data = JSON.parse(bytes); } catch { throw storageError(); }
+  let encrypted = false;
+  try {
+    data = JSON.parse(bytes);
+    if (data?.version === 2) {
+      // Older versions reject v2 instead of replacing a locked list with an
+      // empty one. The type inside the authenticated payload binds its purpose.
+      const vault = require("./provider-secrets.cjs");
+      const decoded = JSON.parse(vault.decryptString(Buffer.from(data.sealed, "base64")));
+      if (decoded.type !== "codexpp.accounts.v1") throw storageError();
+      data = decoded.data;
+      encrypted = true;
+    }
+  } catch { throw storageError(); }
   const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
   if (!record(data) || (data.version != null && data.version !== 1) ||
       (data.accounts !== undefined && (!Array.isArray(data.accounts) || !data.accounts.every(record))) ||
@@ -57,17 +71,27 @@ function read() {
     throw storageError();
   }
   return {
-    ...data, version: data.version ?? 1, accounts: data.accounts ?? [], assignments: data.assignments ?? {},
+    ...data, encrypted, version: data.version ?? 1, accounts: data.accounts ?? [], assignments: data.assignments ?? {},
     defaultAccountId: data.defaultAccountId ?? null, activeAccountId: data.activeAccountId ?? null, native: data.native ?? {}
   };
 }
 
 function write(data) {
-  const target = storePath();
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const temp = `${target}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(temp, target);
+  const { encrypted, ...payload } = data;
+  if (!encrypted) return writePrivateJSON(storePath(), payload);
+  const vault = require("./provider-secrets.cjs");
+  const plain = JSON.stringify({ type: "codexpp.accounts.v1", data: payload });
+  const sealed = vault.encryptString(plain);
+  // Verify a full round trip before replacing the only copy.
+  if (vault.decryptString(sealed) !== plain) throw storageError();
+  writePrivateJSON(storePath(), { version: 2, sealed: sealed.toString("base64") });
+}
+
+function setProtection(enabled) {
+  if (typeof enabled !== "boolean" || process.platform !== "darwin") throw storageError();
+  const data = read();
+  if (Boolean(data.encrypted) !== enabled) write({ ...data, encrypted: enabled });
+  return publicView();
 }
 
 function accounts(data = read()) {
@@ -96,15 +120,17 @@ function activeAccountId(data = read()) {
   const list = accounts(data);
   const active = list.find((a) => a.id === data.activeAccountId);
   if (active) return active.id;
-  return list.find((a) => a.id === native.NATIVE_ID)?.id ?? list[0]?.id ?? null;
+  return list.find(a => a.id === data.defaultAccountId)?.id ??
+    list.find((a) => a.id === native.NATIVE_ID)?.id ?? list[0]?.id ?? null;
 }
 
-function updateAccount(id, changes, expectedAccountId) {
+function updateAccount(id, changes, expectedAccountId, baseline) {
   const data = read();
 
   if (id === native.NATIVE_ID) {
     const current = native.read();
     if (!current?.accountId || (expectedAccountId !== undefined && expectedAccountId !== current.accountId)) return null;
+    if (baseline && (current.accessToken !== baseline.accessToken || current.refreshToken !== baseline.refreshToken)) return null;
     const cache = data.native?.displayOwner === current.accountId ? data.native : {};
     data.native = { ...cache, ...changes, displayOwner: current.accountId };
     write(data);
@@ -113,9 +139,20 @@ function updateAccount(id, changes, expectedAccountId) {
 
   const index = data.accounts.findIndex((a) => a.id === id);
   if (index === -1 || (expectedAccountId !== undefined && data.accounts[index].accountId !== expectedAccountId)) return null;
+  if (baseline && (data.accounts[index].accessToken !== baseline.accessToken ||
+      data.accounts[index].refreshToken !== baseline.refreshToken)) return null;
   data.accounts[index] = { ...data.accounts[index], ...changes };
   write(data);
   return data.accounts[index];
+}
+
+function pauseRequests(account, signal) {
+  if (!account?.accountId || !signal) return false;
+  const current = findAccount(account.id);
+  if (!current || current.accountId !== account.accountId) return false;
+  const requestPause = guard.next(current, signal);
+  if (!requestPause) return false;
+  return !!updateAccount(current.id, { requestPause }, current.accountId, account);
 }
 
 function upsertAccount(account) {
@@ -152,9 +189,10 @@ function removeAccount(id, nextId = null) {
   return true;
 }
 
-function setActive(id) {
+function setActive(id, preferred = false) {
   const data = read();
   data.activeAccountId = id;
+  if (preferred) data.defaultAccountId = id;
   write(data);
 }
 
@@ -172,6 +210,7 @@ function publicView() {
   }
   return {
     activeAccountId: activeAccountId(data),
+    protection: process.platform === "darwin" ? Boolean(data.encrypted) : null,
     defaultAccountId: data.defaultAccountId,
     accounts: accounts(data).map((a) => {
       const usageWindows = usageWindowsForAccount(a);
@@ -192,6 +231,9 @@ function publicView() {
         avatarUrl: a.avatarUrl ?? null,
         usedPercent: preferred?.usedPercent ?? (hasStoredWindows ? null : a.usedPercent ?? null),
         usageError: a.usageError ?? null,
+        sessionUnavailable: a.sessionUnavailable === true,
+        pause: guard.active(a),
+        usageRestricted: guard.restricted(a),
         resetAt: preferred?.resetAt ?? (hasStoredWindows ? null : a.resetAt ?? null),
         usageWindows
       };
@@ -209,9 +251,11 @@ module.exports = {
   findAccount,
   activeAccountId,
   updateAccount,
+  pauseRequests,
   upsertAccount,
   removeAccount,
   setActive,
+  setProtection,
   setPreferred,
   publicView
 };

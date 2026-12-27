@@ -28,8 +28,8 @@ gate() {
   info "source version: $v ($b)"
   if [ -f "$SRC_APP/Contents/Resources/webview.asar" ]; then
     case "$v/$b" in
-      26.1209.41427/40556|26.1215.40051/44273) ;;
-      *) die "unsupported two-archive build, expected ChatGPT 26.1209.41427 (40556) or 26.1215.40051 (44273). Use check-client to verify the unmodified official app." ;;
+      26.1209.41427/40556|26.1215.40051/44273|26.1218.51550/48034) ;;
+      *) die "unsupported two-archive build, expected ChatGPT 26.1209.41427 (40556), 26.1215.40051 (44273) or 26.1218.51550 (48034)." ;;
     esac
     SKIP_CLAUDE_PEERS=1
     codesign --verify --deep --strict "$SRC_APP" || die "invalid source signature"
@@ -83,6 +83,15 @@ install_launcher() {
   info "compiling keychain helper"
   clang -O2 -Wall -Wextra -framework Security -framework CoreFoundation \
         -o "$macos/codexpp-keychain" "$REPO_DIR/install/mac/keychain.c"
+  install_work_id
+}
+
+# Keep the existing provider helper (and its Keychain ACL) independent.
+install_work_id() {
+  local helper="$DEST_APP/Contents/MacOS/codexpp-work-id"
+  clang -O2 -Wall -Wextra -DCODEXPP_WORK_ID -framework Security -framework CoreFoundation \
+        -o "$helper" "$REPO_DIR/install/mac/keychain.c"
+  codesign --force --sign - --timestamp=none --options runtime "$helper"
 }
 
 apply_patches() {
@@ -115,6 +124,10 @@ apply_patches() {
 install_hub() {
   info "installing locked hub dependencies"
   (cd "$REPO_DIR/hub" && npm ci --omit=dev --ignore-scripts --no-audit --no-fund) || die "hub npm ci failed"
+  copy_hub
+}
+
+copy_hub() {
   info "copying hub"
   local res="$DEST_APP/Contents/Resources"
   rm -rf "$res/hub"

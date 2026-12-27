@@ -28,18 +28,20 @@ const SHARE_PATTERN =
   `\\(0,(${NAME})\\.jsx\\)\\((${NAME})\\.HeaderAction,\\{actionId:\`codex-conversation-share\`,align:\`end\`,order:100,` +
   `(?:unifiedSlotPosition:\`main\`,)?children:\\(0,\\1\\.jsx\\)\\((${NAME}),\\{conversationId:(${NAME}),hostId:(${NAME})\\}\\)\\}\\)`;
 
-export function helpers({ react, jsx }) {
+export function helpers({ react, jsx, owl = false }) {
   return [
     ";(()=>{",
     "const _cxpTones=['--color-chart-green','--color-chart-blue','--color-chart-yellow','--color-chart-red','--color-chart-orange'];",
     "const _cxpPlans={free:'Free',go:'Go',plus:'Plus',pro:'Pro',prolite:'Pro Lite',team:'Team',business:'Business',enterprise:'Enterprise',edu:'Edu'};",
     // Pure: what the picker shows for a thread. Tested in tools/test-thread-account-header.mjs.
     "globalThis.__cxpThreadAccountRows=(_view,_routing,_threadId,_route,_connections)=>{",
-    "const _accounts=_view?.accounts??[];const _active=_view?.defaultAccountId??_view?.activeAccountId??null;",
+    owl ? "const _accounts=_view?.accounts??[];const _active=_view?.activeAccountId??_view?.defaultAccountId??null;" :
+      "const _accounts=_view?.accounts??[];const _active=_view?.defaultAccountId??_view?.activeAccountId??null;",
     "if(_route){const _conn=(_connections??[]).find(_c=>_c.id===_route.connectionId);const _model=_route.modelId??null;",
     "return{kind:'external',label:_conn?.label??(_model?_model.split('/')[1]:null)??'External provider',model:_model,rows:[],selectedId:null,pinned:false}}",
     "const _owner=_threadId?_routing?.threadOwner?.[_threadId]??null:null;",
-    "const _pinned=Boolean(_owner&&_accounts.some(_a=>_a.id===_owner));",
+    owl ? "const _pinned=Boolean(_owner);" :
+      "const _pinned=Boolean(_owner&&_accounts.some(_a=>_a.id===_owner));",
     "const _selectedId=_pinned?_owner:_active;",
     "const _rows=_accounts.map(_a=>({id:_a.id,label:_a.label??_a.email??_a.id,plan:_a.planType??null,left:typeof _a.usedPercent==='number'?Math.max(0,Math.round(100-_a.usedPercent)):null,selected:_a.id===_selectedId,ineligible:_a.planType==='free'||_a.planType==='go'||Boolean(_routing?.learnedIneligible?.[_a.id])}));",
     "return{kind:'accounts',label:_rows.find(_r=>_r.selected)?.label??'Account',rows:_rows,selectedId:_selectedId,pinned:_pinned}};",
@@ -81,7 +83,7 @@ export function helpers({ react, jsx }) {
     "if(_external){_items.push(_row('provider',{disabled:true,icon:_avatar(_state.label,4,18),title:'Runs on '+_state.label,sub:_state.model??null}));",
     "_items.push(_row('copy',{icon:J.jsx('span',{className:'flex shrink-0 items-center justify-center',style:{width:18},children:_chevron}),title:'Continue with ChatGPT (copy)',sub:'Copies this conversation into a ChatGPT-backed chat',onClick:_copy}))}",
     "else{_state.rows.forEach((_r,_i)=>_items.push(_row(_r.id,{icon:_avatar(_r.label,_i,18),title:_r.plan?_r.label+' \\u00b7 '+(_cxpPlans[_r.plan]??_r.plan):_r.label,sub:_r.ineligible?'Not eligible for Codex':null,right:J.jsxs('span',{className:'flex shrink-0 items-center gap-1.5 text-xs text-codex-description',children:[_r.left==null?null:_r.left+'%',_r.selected?_check:null]}),onClick:()=>_pick(_r.id)})));",
-    "if(_state.pinned)_items.push(_row('automatic',{icon:J.jsx('span',{style:{width:18}}),title:'Automatic',sub:'Use the default account',onClick:_automatic}))}",
+    `if(_state.pinned)_items.push(_row('automatic',{icon:J.jsx('span',{style:{width:18}}),title:'Automatic',sub:'${owl ? 'Снять закрепление и использовать активный аккаунт' : 'Use the default account'}',onClick:_automatic}))}`,
     "const _selectedIndex=_external?4:Math.max(0,_state.rows.findIndex(_r=>_r.selected));",
     "return J.jsxs(J.Fragment,{children:[",
     "J.jsxs('button',{ref:_button,type:'button','data-cxp':'thread-account-trigger','aria-label':'Account for this chat','aria-haspopup':'dialog','aria-expanded':_open,title:_external?'This chat runs on '+_state.label:(_state.pinned?'Pinned to '+_state.label:'Using the default account: '+_state.label),onClick:()=>{_setError(null);_refresh();_setOpen(true)},onMouseEnter:()=>_setHover('trigger'),onMouseLeave:()=>_setHover(null),className:'no-drag cursor-interaction flex h-7 items-center gap-1.5 rounded-md px-2 text-sm text-codex-primary',style:{maxWidth:180,background:_hover==='trigger'?'var(--color-surface-tertiary)':'transparent',border:'none'},children:[_avatar(_state.label,_selectedIndex,16),J.jsx('span',{className:'truncate',children:_state.label}),_chevron]}),",

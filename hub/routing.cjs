@@ -2,6 +2,8 @@ const fs = require("node:fs");
 const path = require("node:path");
 
 const store = require("./store.cjs");
+const { writePrivateJSON } = require("./private-json.cjs");
+const guard = require("./request-guard.cjs");
 const { usageWindowsForAccount } = require("./rate-limits.cjs");
 
 // Pure logic constants
@@ -137,18 +139,20 @@ function isExcluded(excluded, id) {
   return false;
 }
 
+// Shared by the hosted selector and the profile menu. A failed quota probe
+// alone is not proof of an invalid login or an exhausted allowance.
+function poolMembers(accounts, excluded, learned) {
+  return accounts.filter(account => account?.id && !account.sessionUnavailable && !guard.active(account) &&
+    !guard.restricted(account) && !account.pause &&
+    account.disabled !== true && account.enabled !== false &&
+    !isExcluded(excluded, account.id) && !isExcluded(excluded, account.accountId) &&
+    isEligible(account, learned) && !usageForAccount(account).exhausted);
+}
+
 function chooseAccount(snapshots = [], excluded = null, learned = null, now = Date.now()) {
   const storeLearned = learned ?? read().learnedIneligible;
 
-  const candidates = [];
-  for (const account of snapshots) {
-    if (!account || !account.id) continue;
-    if (isExcluded(excluded, account.id) || (account.accountId && isExcluded(excluded, account.accountId))) continue;
-    if (!isEligible(account, storeLearned)) continue;
-    const usage = usageForAccount(account);
-    if (usage.exhausted) continue;
-    candidates.push(account);
-  }
+  const candidates = poolMembers(snapshots, excluded, storeLearned);
 
   if (candidates.length === 0) return null;
 
@@ -230,18 +234,36 @@ const routingPath = storePath;
 function read() {
   try {
     const data = JSON.parse(fs.readFileSync(storePath(), "utf8"));
+    const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+    if (!record(data) || (data.version !== undefined && data.version !== 1) ||
+        (data.autoRoute !== undefined && typeof data.autoRoute !== "boolean") ||
+        ["threadOwner", "poolAssigned", "manualPins", "pinIdentities", "learnedIneligible"].some(key =>
+          data[key] !== undefined && !record(data[key]))) throw Error("Invalid routing settings");
+    for (const [thread, id] of Object.entries(data.manualPins ?? {})) {
+      if (!validKey(thread) || !validKey(id)) throw Error("Invalid chat pin");
+    }
     return {
       version: data.version ?? 1,
-      threadOwner: typeof data.threadOwner === "object" && data.threadOwner !== null ? data.threadOwner : {},
+      threadOwner: data.threadOwner ?? {},
+      poolAssigned: data.poolAssigned ?? {},
+      // Older versions used threadOwner for both history and user choices.
+      // Only a new explicit action can authorize a per-chat override.
+      manualPins: data.manualPins ?? {},
+      pinIdentities: data.pinIdentities ?? {},
       learnedIneligible: sanitizeLearnedIneligible(data.learnedIneligible),
       autoRoute: data.autoRoute !== false
     };
-  } catch {
+  } catch (error) {
+    const missing = error.code === "ENOENT";
     return {
       version: 1,
       threadOwner: {},
+      poolAssigned: {},
+      manualPins: {},
+      pinIdentities: {},
       learnedIneligible: {},
-      autoRoute: true
+      autoRoute: missing,
+      ...(!missing && { storageError: true })
     };
   }
 }
@@ -249,11 +271,8 @@ function read() {
 const readRouting = read;
 
 function write(data) {
-  const target = storePath();
-  fs.mkdirSync(path.dirname(target), { recursive: true });
-  const temp = `${target}.tmp`;
-  fs.writeFileSync(temp, `${JSON.stringify(data, null, 2)}\n`, { mode: 0o600 });
-  fs.renameSync(temp, target);
+  if (data.storageError) throw Error("Cannot safely update routing settings");
+  writePrivateJSON(storePath(), data);
 }
 
 const writeRouting = write;
@@ -263,24 +282,39 @@ function ownerOf(threadId) {
   return data.threadOwner[threadId] ?? null;
 }
 
-function learnThreadOwner(threadId, accountId) {
+function learnThreadOwner(threadId, accountId, automatic = false, identity = null) {
+  if (!validKey(threadId) || !validKey(accountId)) throw Error("Invalid account or thread");
   const data = read();
-  if (data.threadOwner[threadId] === accountId) return data;
+  if (automatic && data.manualPins[threadId]) return data;
+  if (data.threadOwner[threadId] === accountId &&
+      (automatic ? data.poolAssigned[threadId] === true :
+        data.manualPins[threadId] === accountId && (data.pinIdentities[threadId] ?? null) === identity)) return data;
   data.threadOwner[threadId] = accountId;
+  if (automatic) data.poolAssigned[threadId] = true;
+  else {
+    delete data.poolAssigned[threadId];
+    data.manualPins[threadId] = accountId;
+    if (identity) data.pinIdentities[threadId] = identity;
+    else delete data.pinIdentities[threadId];
+  }
   write(data);
   return data;
 }
 
 function forgetThreadOwner(threadId) {
   const data = read();
-  if (!threadId || !(threadId in data.threadOwner)) return data;
+  if (!validKey(threadId) || (!data.threadOwner[threadId] && !data.manualPins[threadId])) return data;
   delete data.threadOwner[threadId];
+  delete data.poolAssigned[threadId];
+  delete data.manualPins[threadId];
+  delete data.pinIdentities[threadId];
   write(data);
   return data;
 }
 
 function setAutoRoute(enabled) {
   const data = read();
+  if (data.storageError) throw Error("Cannot read routing settings");
   const next = Boolean(enabled);
   if (data.autoRoute === next) return data;
   data.autoRoute = next;
@@ -288,8 +322,12 @@ function setAutoRoute(enabled) {
   return data;
 }
 
+function validKey(value) {
+  return typeof value === "string" && value.length > 0 && value.length <= 256 && !(value in Object.prototype);
+}
+
 function markIneligible(accountId, reason = "ineligible") {
-  if (!accountId) return read();
+  if (!validKey(accountId) || typeof reason !== "string" || reason.length > 256) return read();
   // Quota/model limit events are temporary failover signals, not account eligibility facts.
   if (isTransientIneligibleReason(reason)) return read();
   const data = read();
@@ -319,6 +357,7 @@ function clearIneligible(accountId) {
 }
 
 module.exports = {
+  validKey,
   CODEX_ELIGIBLE_PLANS,
   BLOCKED_PLANS,
   TRANSIENT_INELIGIBLE_REASONS,
@@ -332,6 +371,7 @@ module.exports = {
   usageForAccount,
   urgencyScore,
   chooseAccount,
+  poolMembers,
   storePath,
   routingPath,
   read,

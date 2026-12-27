@@ -6,7 +6,15 @@
 // so it also survives account switches that recreate the web contents.
 const fs = require('node:fs');
 const path = require('node:path');
-const SCRIPT = fs.readFileSync(path.join(__dirname, 'renderer-accounts-submenu.js'), 'utf8');
+const SCRIPT = ['renderer-owl-routing.js', 'renderer-paused-turn.js', 'renderer-accounts-submenu.js']
+  .map(name => fs.readFileSync(path.join(__dirname, name), 'utf8')).join('\n;');
+
+function pauseChanged(electron) {
+  for (const contents of electron.webContents?.getAllWebContents() ?? []) {
+    if (!contents.isDestroyed() && contents.getURL().startsWith('app://-/'))
+      contents.executeJavaScript("globalThis.dispatchEvent(new Event('cxp-pause-changed'))").catch(() => {});
+  }
+}
 
 function install(electron) {
   const { app, webContents } = electron;
@@ -16,7 +24,8 @@ function install(electron) {
     const type = typeof contents.getType === 'function' ? contents.getType() : '';
     if (type === 'backgroundPage' || type === 'devtools' || type === 'remote') return;
     const apply = () => {
-      if (!contents.isDestroyed()) contents.executeJavaScript(SCRIPT, true).catch(() => {});
+      if (!contents.isDestroyed() && contents.getURL().startsWith('app://-/'))
+        contents.executeJavaScript(SCRIPT, true).catch(() => {});
     };
     contents.on('did-finish-load', apply);
     if (!contents.isLoading()) apply();
@@ -27,4 +36,4 @@ function install(electron) {
   else app.whenReady().then(existing);
 }
 
-module.exports = { install };
+module.exports = { install, pauseChanged };
