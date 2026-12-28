@@ -1,33 +1,19 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
-
-function requireExisting(label, candidate) {
-  const resolved = path.resolve(candidate);
-  if (!fs.existsSync(resolved)) {
-    throw new Error(`${label} not found: ${resolved}. Set ${label === "Codex engine" ? "CODEX_BIN" : "CODEXPP_ASAR"} explicitly.`);
-  }
-  return resolved;
+// Source-safety candidate only. No path, including an explicit override,
+// proves that a selected installed binary, archive or database is a safe
+// local/offline fixture. Refuse before consulting the filesystem, network,
+// environment overrides or caller-supplied path objects.
+function disabled(setting) {
+  throw new Error(setting + ': path access disabled in the source-safety candidate.');
 }
 
-export function resolveInstalledCodexBinary(override = process.env.CODEX_BIN) {
-  const candidate = override || (process.platform === "win32"
-    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Programs", "CodexPP", "resources", "codex.exe")
-    : process.platform === "darwin"
-      ? "/Applications/CodexPP.app/Contents/Resources/codex"
-      : "codex");
-  return requireExisting("Codex engine", candidate);
+export function resolveInstalledCodexBinary() {
+  return disabled('CODEX_BIN');
 }
 
-export function resolveInstalledAsar(override = process.env.CODEXPP_ASAR) {
-  if (override) return requireExisting("Codex++ app.asar", override);
-  if (process.env.CODEX_BIN) {
-    return requireExisting("Codex++ app.asar", path.join(path.dirname(process.env.CODEX_BIN), "app.asar"));
-  }
-  const candidate = process.platform === "win32"
-    ? path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), "AppData", "Local"), "Programs", "CodexPP", "resources", "app.asar")
-    : process.platform === "darwin"
-      ? "/Applications/CodexPP.app/Contents/Resources/app.asar"
-      : "app.asar";
-  return requireExisting("Codex++ app.asar", candidate);
+export function resolveInstalledAsar() {
+  return disabled('CODEXPP_ASAR');
+}
+
+export function resolveDiagnosticDatabase() {
+  return disabled('LOG_DATABASE');
 }

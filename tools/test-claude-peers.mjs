@@ -6,7 +6,7 @@ import path from 'node:path';
 import net from 'node:net';
 import { spawn, spawnSync } from 'node:child_process';
 import { once } from 'node:events';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
@@ -21,91 +21,194 @@ function fixture(t) {
   });
   return dir;
 }
-function install(dir, remove = false) {
-  const result = spawnSync(process.execPath, [path.join(integration, 'install.mjs'),
-    '--codex-home', dir, ...(remove ? ['--remove'] : [])], { encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
+function safetyFixture(t) {
+  const dir = fs.mkdtempSync(path.join(root, '.safety-config-fixture-'));
+  t.after(() => {
+    const info = fs.lstatSync(dir);
+    assert.ok(info.isDirectory() && !info.isSymbolicLink(), 'fixture directory was replaced');
+    const resolvedDir = fs.realpathSync(dir);
+    assert.equal(path.dirname(resolvedDir), fs.realpathSync(root));
+    assert.ok(path.basename(resolvedDir).startsWith('.safety-config-fixture-'));
+    fs.rmSync(resolvedDir, { recursive: true, force: true });
+  });
+  return dir;
 }
 
-test('installer skips absent config, is idempotent, and preserves backups', t => {
-  const dir = fixture(t), config = path.join(dir, 'config.toml');
-  install(dir);
-  assert.equal(fs.existsSync(path.join(dir, 'mcp')), false);
-  const original = 'model = "test"\n[mcp_servers.other]\ncommand = "other"\n';
-  fs.writeFileSync(config, original);
-  install(dir);
-  const installed = fs.readFileSync(config, 'utf8');
-  install(dir);
-  assert.equal(fs.readFileSync(config, 'utf8'), installed);
-  assert.ok(fs.existsSync(path.join(dir, 'mcp', 'claude-peers', 'server.mjs')));
-  install(dir, true);
-  assert.equal(fs.readFileSync(config, 'utf8').trim(), original.trim());
-  const backups = fs.readdirSync(dir).filter(n => n.includes('.bak-claude-peers-'));
-  assert.equal(backups.length, 2, 'install and removal must keep separate backups');
-  assert.ok(backups.some(n => fs.readFileSync(path.join(dir, n), 'utf8') === original));
-});
-
-test('installer ignores markers in comments and multiline strings', t => {
-  const dir = fixture(t), config = path.join(dir, 'config.toml');
-  const original = '# example: [mcp_servers.claude_peers]\nmodel = "test"\nnotes = """\n[mcp_servers.claude_peers]\nexample only\n"""\n[mcp_servers.other]\ncommand = "other"\n';
-  fs.writeFileSync(config, original);
-  install(dir);
-  assert.ok(fs.readFileSync(config, 'utf8').startsWith(original));
-  install(dir, true);
-  assert.equal(fs.readFileSync(config, 'utf8').trim(), original.trim());
-});
-
-test('installer removes owned subtables but preserves indented unrelated sections', t => {
-  const dir = fixture(t), config = path.join(dir, 'config.toml');
-  fs.writeFileSync(config, '[mcp_servers.claude_peers]\ncommand="old"\n[mcp_servers.claude_peers.env]\nEXAMPLE="value"\n  [mcp_servers.other]\ncommand="keep"\n');
-  install(dir, true);
-  assert.equal(fs.readFileSync(config, 'utf8'), '  [mcp_servers.other]\ncommand="keep"\n');
-});
-
-test('installer accepts quoted keys and preserves array tables and environment overrides', t => {
-  const dir = fixture(t), config = path.join(dir, 'config.toml');
-  fs.writeFileSync(config, '["mcp_servers" . \'claude_peers\']\ncommand="old"\n[mcp_servers.claude_peers.env]\nEXAMPLE="keep"\n[[skills.config]]\npath="keep"\n');
-  install(dir);
-  const updated = fs.readFileSync(config, 'utf8');
-  assert.ok(updated.includes('[mcp_servers.claude_peers.env]\nEXAMPLE="keep"'));
-  assert.ok(updated.includes('[[skills.config]]\npath="keep"'));
-  assert.equal(updated.includes('command="old"'), false);
-  install(dir, true);
-  assert.equal(fs.readFileSync(config, 'utf8').trim(), '[[skills.config]]\npath="keep"');
-});
-
-test('Windows scripts parse and registration uses the private home and skip flag', { skip: process.platform !== 'win32' }, t => {
-  const dir = fixture(t), config = path.join(dir, 'config.toml');
-  fs.writeFileSync(config, 'model="test"\n');
-  const script = path.join(dir, 'installer-test.ps1');
-  fs.writeFileSync(script, `param([string]$RepoRoot, [string]$TestHome)
-$ErrorActionPreference = 'Stop'
-$env:CODEX_HOME = $TestHome
-$DataDir = Join-Path $TestHome 'private-data'
-New-Item -ItemType Directory -Path (Join-Path $DataDir 'codex-home') -Force | Out-Null
-Copy-Item -LiteralPath (Join-Path $TestHome 'config.toml') -Destination (Join-Path $DataDir 'codex-home/config.toml')
-foreach ($file in @('install.ps1', 'uninstall.ps1')) {
-  $tokens = $null; $errors = $null
-  $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $RepoRoot "install/windows/$file"), [ref]$tokens, [ref]$errors)
-  if ($errors.Count) { throw ($errors | Out-String) }
-  if ($file -eq 'install.ps1') {
-    $fn = $ast.Find({ param($node) $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $node.Name -eq 'Install-ClaudePeers' }, $true)
-    . ([scriptblock]::Create($fn.Extent.Text))
+function syntheticInstallerEnvironment(dir) {
+  // A child test cannot inherit credentials, preload hooks (NODE_OPTIONS) or
+  // host profile paths. Preserve only basic OS values needed to start Node.
+  const env = {};
+  for (const key of ['SystemRoot', 'WINDIR']) {
+    if (process.env[key]) env[key] = process.env[key];
   }
+  return {
+    ...env,
+    CODEX_HOME: dir, HOME: dir, USERPROFILE: dir,
+    LOCALAPPDATA: dir, APPDATA: dir, TEMP: dir, TMP: dir, TMPDIR: dir,
+  };
 }
-function Info($message) {}
-$SkipClaudePeers = $true
-Install-ClaudePeers
-if (Test-Path (Join-Path $DataDir 'codex-home/mcp')) { throw 'Skip flag ignored' }
-$SkipClaudePeers = $false
-Install-ClaudePeers
-if ($LASTEXITCODE -ne 0) { throw 'Registration failed' }
-`);
-  const result = spawnSync('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', script, root, dir], { encoding: 'utf8' });
-  assert.equal(result.status, 0, result.stderr);
-  assert.ok(fs.existsSync(path.join(dir, 'private-data', 'codex-home', 'mcp', 'claude-peers', 'server.mjs')));
-  assert.equal(fs.readFileSync(config, 'utf8'), 'model="test"\n');
+
+function runSafetyInstaller(dir, args, { restrictFiles = false } = {}) {
+  const script = path.join(integration, 'install.mjs');
+  const restriction = restrictFiles ? ['--permission', '--allow-fs-read=' + script] : [];
+  const result = spawnSync(process.execPath, [...restriction, script, ...args], {
+    encoding: 'utf8', env: syntheticInstallerEnvironment(dir), cwd: dir,
+    windowsHide: true, timeout: 10000, maxBuffer: 65536,
+  });
+  assert.equal(result.error, undefined, 'installer fixture process must start and terminate');
+  assert.equal(result.signal, null, 'installer fixture must not be killed');
+  return result;
+}
+
+function invokeSafetyInstaller(dir, args, mode, before = snapshot(dir), options = {}) {
+  const result = runSafetyInstaller(dir, args, options);
+  assert.deepEqual(snapshot(dir), before, 'every operation must leave the synthetic profile byte-identical');
+  assert.equal(result.status, 78, result.stderr);
+  assert.equal(result.stdout, '', 'refusal must not produce misleading success output');
+  assert.equal(result.stderr.trim(), mode === 'remove'
+    ? '==> claude-peers automatic removal disabled; configuration and files preserved'
+    : '==> claude-peers automatic registration disabled; configuration and files preserved');
+}
+
+function snapshot(dir, relative = '') {
+  const children = fs.readdirSync(path.join(dir, relative)).sort();
+  const out = {};
+  for (const name of children) {
+    const child = path.join(relative, name);
+    const file = path.join(dir, child);
+    const info = fs.lstatSync(file);
+    if (info.isSymbolicLink()) {
+      out[child] = { link: fs.readlinkSync(file) };
+    } else if (info.isDirectory()) {
+      out[child] = { directory: true };
+      Object.assign(out, snapshot(dir, child));
+    } else {
+      out[child] = { size: info.size,
+        sha256: createHash('sha256').update(fs.readFileSync(file)).digest('hex') };
+    }
+  }
+  return out;
+}
+
+test('installer safety preserves an absent config directory in both operations', t => {
+  const dir = safetyFixture(t);
+  const before = snapshot(dir);
+  invokeSafetyInstaller(dir, ['--codex-home', dir], 'install');
+  invokeSafetyInstaller(dir, ['--codex-home', dir, '--remove'], 'remove');
+  assert.deepEqual(snapshot(dir), before);
 });
+
+test('installer safety preserves arbitrary existing TOML, including ambiguous or malformed sections', t => {
+  const dir = safetyFixture(t), config = path.join(dir, 'config.toml');
+  const cases = [
+    'model = "test"\n[mcp_servers.other]\ncommand = "other"\n',
+    '[mcp_servers.claude_peers]\ncommand="foreign"\n[ keep ]\nvalue=7\n',
+    '[ mcp_servers.claude_peers ]\ncommand="foreign"\n[ keep ]\nvalue=7\n',
+    'mcp_servers = { claude_peers = { command = "foreign" } }\n',
+    '[mcp_servers.claude_peers]\nargs = [\n [2]\n]\n[keep]\nvalue=7\n',
+    '["\\U0001F600"]\nexample=1\n[mcp_servers.claude_peers]\ncommand="foreign"\n',
+    'notes="""\n[mcp_servers.claude_peers]\nnot a table\n""""\n[keep]\nvalue=7\n',
+    '\uFEFF# arbitrary bytes and CRLF\r\n[mcp_servers.claude_peers]\r\ncommand="foreign"\r\n',
+    '[mcp_servers.claude_peers]\ncommand = "broken',
+  ];
+  for (const original of cases) {
+    fs.writeFileSync(config, original);
+    const before = snapshot(dir);
+    invokeSafetyInstaller(dir, ['--codex-home', dir], 'install');
+    assert.deepEqual(snapshot(dir), before, 'registration must not mutate config or files');
+    invokeSafetyInstaller(dir, ['--codex-home', dir, '--remove'], 'remove');
+    assert.deepEqual(snapshot(dir), before, 'removal must not mutate config or files');
+  }
+});
+
+test('installer safety does not remove unrelated or ambiguous TOML tables', t => {
+  const dir = safetyFixture(t);
+  fs.writeFileSync(path.join(dir, 'config.toml'),
+    '[mcp_servers.claude_peers]\ncommand="manual-command"\n[ keep ]\nvalue=42\n');
+  const before = snapshot(dir);
+  invokeSafetyInstaller(dir, ['--codex-home', dir, '--remove'], 'remove');
+  assert.deepEqual(snapshot(dir), before);
+});
+
+test('installer safety preserves an existing manually-owned integration and nested files', t => {
+  const dir = safetyFixture(t);
+  const ownedBySomeoneElse = path.join(dir, 'mcp', 'claude-peers');
+  fs.mkdirSync(path.join(ownedBySomeoneElse, 'nested'), { recursive: true });
+  fs.writeFileSync(path.join(dir, 'config.toml'),
+    '[mcp_servers.claude_peers]\ncommand="manual-command"\n' +
+    '[mcp_servers.claude_peers.env]\nNAME="example"\n[ keep ]\nvalue=42\n');
+  fs.writeFileSync(path.join(ownedBySomeoneElse, 'server.mjs'), '// manually owned file\n');
+  fs.writeFileSync(path.join(ownedBySomeoneElse, 'README.md'), 'custom notes\n');
+  fs.writeFileSync(path.join(ownedBySomeoneElse, 'nested', 'sentinel.bin'), Buffer.from([0, 1, 2, 255]));
+  const before = snapshot(dir);
+  for (let run = 0; run < 2; run++) {
+    invokeSafetyInstaller(dir, ['--codex-home', dir], 'install');
+    assert.deepEqual(snapshot(dir), before);
+    invokeSafetyInstaller(dir, ['--codex-home', dir, '--remove'], 'remove');
+    assert.deepEqual(snapshot(dir), before);
+  }
+});
+
+test('installer CLI preserves the synthetic fallback profile', t => {
+  const dir = safetyFixture(t);
+  fs.writeFileSync(path.join(dir, 'config.toml'), '# no automatic integration\n[keep]\nvalue=1\n');
+  const before = snapshot(dir);
+  invokeSafetyInstaller(dir, [], 'install');
+  invokeSafetyInstaller(dir, ['--remove'], 'remove');
+  assert.deepEqual(snapshot(dir), before);
+});
+
+test('installer CLI help is read-only and distinguishes disabled operations', t => {
+  const dir = safetyFixture(t);
+  const before = snapshot(dir);
+  for (const help of ['--help', '-h']) {
+    const result = runSafetyInstaller(dir, [help]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.match(result.stdout, /Automatic registration and removal are disabled/);
+    assert.deepEqual(snapshot(dir), before);
+  }
+});
+
+test('installer CLI refuses every mixed or malformed help invocation', t => {
+  const dir = safetyFixture(t);
+  fs.writeFileSync(path.join(dir, 'config.toml'), '# synthetic keep\n');
+  const before = snapshot(dir);
+  for (const args of [
+    ['--remove', '--help'], ['-h', '--remove'], ['--codex-home', '--help'],
+    ['--codex-home', '-h'], ['--help', '--codex-home', dir], ['--help', '--help'],
+    ['--', '--help'], ['--help', '--unknown'],
+  ]) {
+    invokeSafetyInstaller(dir, args, args.includes('--remove') ? 'remove' : 'install', before);
+  }
+});
+
+test('installer safety rejects ambiguous profile arguments without disclosure or mutation', t => {
+  const dir = safetyFixture(t);
+  const notDirectory = path.join(dir, 'synthetic-private-path-sentinel.txt');
+  fs.writeFileSync(notDirectory, 'synthetic contents');
+  const absent = path.join(dir, 'synthetic-private-path-absent');
+  const before = snapshot(dir);
+  for (const args of [
+    ['--codex-home'], ['--codex-home', ''], ['--codex-home', notDirectory],
+    ['--codex-home', absent], ['--unknown', absent], ['--codex-home', absent, '--codex-home', dir],
+    ['--codex-home', absent, '--remove'], ['--remove', '--remove'],
+  ]) {
+    invokeSafetyInstaller(dir, args, args.includes('--remove') ? 'remove' : 'install', before);
+  }
+  assert.equal(fs.existsSync(absent), false);
+});
+
+test('installer safety refusal works even with all profile reads and writes denied by Node', t => {
+  const dir = safetyFixture(t);
+  fs.writeFileSync(path.join(dir, 'config.toml'), '# synthetic inaccessible file\n');
+  const before = snapshot(dir);
+  // Node grants access only to the installer script, never to the fixture.
+  // This tests refusal without granting even read access to a pretend home.
+  invokeSafetyInstaller(dir, ['--codex-home', dir], 'install', before, { restrictFiles: true });
+  invokeSafetyInstaller(dir, ['--codex-home', dir, '--remove'], 'remove', before, { restrictFiles: true });
+});
+
 
 async function peer(t) {
   const dir = fixture(t);
