@@ -66,16 +66,20 @@ const clone = value => structuredClone(value);
 const model = {
   id:'synthetic', label:'Example', enabled:false, supported:false,
   efforts:[], defaultEffort:null, protocol:'chat', contextWindow:4096,
+  images:false, tools:true, requestProfile:null,
 };
 const preset = {
-  name:'Example connection', endpoint:'https://example.invalid/api', supported:true, protocol:'chat', models:[model],
+  // This address is fixture metadata only; mount() never issues a network request.
+  name:'Example connection', endpoint:'http://localhost:1/api', supported:true, local:true, opencode:false,
+  protocol:'chat', note:'', models:[model],
 };
 const connection = {
   id:'synthetic-id', providerId:'opencode-go', label:'Example connection',
-  endpoint:preset.endpoint, enabled:true, hasKey:false, models:[model], status:'untested',
+  endpoint:preset.endpoint, enabled:true, hasKey:false, models:[model], status:'untested', checkedAt:null,
 };
 function makeView(connections=[]) {
-  return clone({ connections, preferred:{}, presets:{'opencode-go':preset}, registry:{revision:'example123456'},
+  return clone({ version:1, connections, preferred:{}, presets:{'opencode-go':preset}, registry:{revision:'e'.repeat(40),updatedAt:null},
+    efforts:['none','minimal','low','medium','high','xhigh','max','ultra'],
     conversationSending:{available:false,reason:'synthetic disabled'} });
 }
 const tick = () => new Promise(r=>setImmediate(r));
@@ -115,6 +119,7 @@ function mount(handle, confirmDiscard=()=>true) {
       return {ok:true,data:clone(value)};
     }}},
     Option:FakeOption,
+    URL,
     structuredClone,
     confirm:confirmDiscard,
   };
@@ -153,26 +158,28 @@ test('pending operation locks inputs and rejects overlapping mutation, retaining
   assert.deepEqual(ui.calls,['view','save']);
   pending.resolve(makeView([connection])); await settle();
   assert.equal(ui.nodes.label.disabled,false);
-  const restored=all(ui.nodes.models).filter(n=>n.tagName==='INPUT').find(n=>n.type==='checkbox');
-  assert.equal(restored.disabled,true);
+  assert.equal(disabled.disabled,true);
+  assert.equal(ui.nodes.editor.hidden,true);
+  assert.equal(ui.nodes.discover.disabled,true);
 });
 
-test('save is committed before failed verification; status and local readback distinguish the result',async()=>{
-  let committed=false;
+test('new settings save remains local even when a key is entered; live verification stays disabled',async()=>{
   const ui=mount(method=>{
-    if(method==='view')return makeView(committed?[{...connection,status:'offline'}]:[]);
-    if(method==='save'){committed=true;return makeView([connection]);}
-    if(method==='discover')return {ok:false,error:'synthetic sensitive error marker'};
-    throw Error('unexpected');
+    if(method==='view')return makeView();
+    if(method==='save')return makeView([{...connection,hasKey:true}]);
+    throw Error('unexpected network or other operation');
   });
   await settle(); ui.nodes.add.onclick();
   ui.nodes['api-key'].value='synthetic-unsaved';
+  assert.equal(ui.nodes.discover.disabled,true);
   await ui.nodes.discover.onclick(); await settle();
-  assert.deepEqual(ui.calls,['view','save','discover','view']);
+  assert.deepEqual(ui.calls,['view']);
+  assert.equal(ui.nodes['api-key'].value,'synthetic-unsaved');
+  await submit(ui);await settle();
+  assert.deepEqual(ui.calls,['view','save']);
   assert.equal(ui.nodes['api-key'].value,'');
-  assert.match(ui.nodes.status.textContent,/saved.*verif.*fail/i);
-  assert.doesNotMatch(ui.nodes.status.textContent,/sensitive error marker/);
-  assert.match(text(ui.nodes.cards),/Unavailable/);
+  assert.match(ui.nodes.status.textContent,/new local settings saved.*verification.*disabled/i);
+  assert.equal(ui.nodes.editor.hidden,true);
 });
 
 test('discard via close, changed preset, endpoint or tab clears unsaved key',async()=>{
@@ -237,44 +244,20 @@ test('ambiguous newly saved connection is not automatically verified',async()=>{
     if(method==='discover')return makeView([{...connection,status:'ready'}]);
     throw Error('unexpected');
   });
-  await settle(); ui.nodes.add.onclick(); await ui.nodes.discover.onclick(); await settle();
+  await settle(); ui.nodes.add.onclick(); await submit(ui); await settle();
   assert.deepEqual(ui.calls,['view','save']);
-  assert.match(ui.nodes.status.textContent,/saved.*(could not|ambiguous|identify)/i);
+  assert.match(ui.nodes.status.textContent,/save not confirmed.*(could not|ambiguous|identify)/i);
 });
 
-test('account menu does not invoke an action on pointerdown or untrusted click',()=>{
-  const name=/function onAccountClick\(event\)/.test(accountSrc)?'onAccountClick':'onPointerDownOutsidePanel';
-  const match=new RegExp('function '+name+'\\(event\\) \\{[\\s\\S]*?\\n  \\}').exec(accountSrc);
-  assert.ok(match,'account interaction handler present');
-  const actions=[];
-  class Target {
-    closest(s){
-      if(s.includes('logout'))return {dataset:{cxpAccountLogout:'synthetic'}};
-      return null;
-    }
-  }
-  const context={
-    Element:Target,isOpen:true,panel:{classList:{contains:()=>true},contains:()=>true},
-    doLogout:id=>actions.push('logout:'+id),doSelect:id=>actions.push('select:'+id),
-  };
-  const handler=vm.runInNewContext(match[0]+';'+name,context);
-  const makeEvent=(type,button,isTrusted)=>({
-    type,button,isTrusted,isPrimary:true,target:new Target(),
-    preventDefault(){},stopPropagation(){},stopImmediatePropagation(){},
-  });
-  handler(makeEvent('pointerdown',0,true));
-  handler(makeEvent('pointerdown',2,true));
-  handler(makeEvent('click',0,false));
-  handler(makeEvent('click',2,true));
-  assert.deepEqual(actions,[]);
-  assert.match(accountSrc,/addEventListener\('click', onAccountClick, true\)/);
+test('supplementary account menus expose no selection, logout, protection mutation or stock row hiding',()=>{
+  assert.doesNotMatch(accountSrc,/__cxpActivate|__cxpSignOut|protect-accounts|onAccountClick|data-cxp-account-row-hidden|routingView/);
+  assert.doesNotMatch(src, /native-select|Use this account/);
 });
-
 
 test('external conversation controls stay absent even for a previously successful check',async()=>{
   const ui=mount(method=>{
-    if(method==='view')return makeView([{...connection,status:'ready'}]);
-    if(method==='usage')return {providers:makeView([{...connection,status:'ready'}]),native:[]};
+    if(method==='view')return makeView([{...connection,status:'ready',checkedAt:1}]);
+    if(method==='usage')return {providers:makeView([{...connection,status:'ready',checkedAt:1}]),native:[]};
     throw Error('unexpected: '+method);
   });
   await settle();
@@ -313,7 +296,7 @@ test('forced host close during save suppresses stale completion and follow-on ve
     throw Error('unexpected');
   });
   await settle(); ui.nodes.add.onclick(); ui.nodes['api-key'].value='synthetic-draft';
-  ui.nodes.discover.onclick(); await tick();
+  submit(ui); await tick();
   const oldStatus=ui.nodes.status.textContent;
   ui.dialog.open=false;
   // Native dialog.close() changes open immediately but dispatches close later.
@@ -326,39 +309,30 @@ test('forced host close during save suppresses stale completion and follow-on ve
   assert.equal(ui.nodes.status.textContent,oldStatus);
 });
 
-test('forced host close during failed verification prevents local reread and stale status',async()=>{
-  const pending=deferred();
-  const ui=mount(method=>{
-    if(method==='view')return makeView([connection]);
-    if(method==='save')return makeView([connection]);
-    if(method==='discover')return pending.promise;
-    throw Error('unexpected');
-  });
+test('disabled refresh controls never invoke IPC even with a cached stale card and forced host close',async()=>{
+  const ui=mount(method=>{assert.equal(method,'view');return makeView([connection]);});
   await settle();
   const refresh=all(ui.nodes.cards).find(n=>n.tagName==='BUTTON'&&n.textContent==='Refresh models');
-  refresh.onclick(); await tick();
-  ui.dialog.open=false; ui.dialog.emit('close');
+  assert.equal(refresh.disabled,true);
   const oldStatus=ui.nodes.status.textContent;
-  pending.resolve({ok:false,error:'synthetic failure'}); await settle();
-  assert.deepEqual(ui.calls,['view','discover']);
+  await refresh.onclick();await settle();
+  ui.dialog.open=false; ui.dialog.emit('close');
+  await refresh.onclick();await settle();
+  assert.deepEqual(ui.calls,['view']);
   assert.equal(ui.nodes.editor.hidden,true);
   assert.equal(ui.nodes.status.textContent,oldStatus);
 });
 
-test('delete acknowledgement with connection still present must not claim deletion',async()=>{
-  assert.match(src,/Sending external conversations remains disabled in this revision/);
-  assert.doesNotMatch(src,/cannot continue until it is reconnected/);
-  const ui=mount(method=>{
-    if(method==='view'||method==='remove')return makeView([connection]);
-    throw Error('unexpected');
-  });
+test('existing deletion is unavailable without an authoritative connection revision',async()=>{
+  const ui=mount(method=>{assert.equal(method,'view');return makeView([connection]);});
   await settle();
   const remove=all(ui.nodes.cards).find(n=>n.tagName==='BUTTON'&&n.textContent==='Delete connection');
-  await remove.onclick(); await settle();
-  assert.deepEqual(ui.calls,['view','remove']);
+  assert.equal(remove.disabled,true);
+  assert.match(remove.title,/authoritative connection revision/i);
+  await remove.onclick();await settle();
+  assert.deepEqual(ui.calls,['view']);
   assert.match(text(ui.nodes.cards),/Example connection/);
-  assert.match(ui.nodes.status.textContent,/not confirmed|could not confirm/i);
-  assert.doesNotMatch(ui.nodes.status.textContent,/^Connection deleted\./);
+  assert.doesNotMatch(ui.nodes.status.textContent,/Connection deleted/);
 });
 
 test('close during initial read never attaches stale response or retries',async()=>{
@@ -387,17 +361,33 @@ test('tabs use manual keyboard activation, do not make requests on arrow focus',
   assert.deepEqual(ui.calls,['view']);
 });
 
-test('account selection failure never displays raw backend error text',async()=>{
-  const match=/async function doSelect\(accountId\) \{[\s\S]*?\n  \}/.exec(accountSrc);
-  assert.ok(match,'account selection handler present');
-  const errors=[];
-  const context={__codexpp:{},__cxpActivate:async()=>{throw Error('synthetic-private-backend-detail')},
-    hidePanel:()=>assert.fail('closed despite failure'),closeMenu:()=>assert.fail('closed despite failure'),
-    showError:value=>errors.push(value)};
-  const handler=vm.runInNewContext(match[0]+';doSelect',context);
-  await handler('synthetic');
-  assert.equal(errors.length,1);
-  assert.doesNotMatch(errors[0],/synthetic-private-backend-detail/);
+test('account read failure clears stale records and never displays raw backend error text',async()=>{
+  const match=/async function refreshPanel\(force = false\) \{[\s\S]*?\n  \}/.exec(accountSrc);
+  assert.ok(match);
+  const panel={children:[{fixture:'stale'}],replaceChildren(){this.children=[]},append(node){this.children.push(node)}};
+  const calls=[];
+  let supplied=()=>{throw Error('synthetic-private-backend-detail')};
+  const context={isOpen:true,refreshToken:0,lastSignature:'',panel,ensurePanel:()=>panel,positionPanel(){},
+    __codexpp:{accountsSync(){calls.push('read');return supplied()},owl(){assert.fail('mutation must not be invoked')}},
+    el:(tag,cls,text)=>({tag,cls,text}),makeAccountCard:account=>({account})};
+  const refresh=vm.runInNewContext(match[0]+';refreshPanel',context);
+  await refresh(true);
+  assert.equal(panel.children.length,1);
+  assert.match(panel.children[0].text,/неизвестно/i);
+  assert.doesNotMatch(panel.children[0].text,/synthetic-private-backend-detail|Нет подключённых аккаунтов/);
+  supplied=()=>({storageError:'fixture-private',accounts:[{id:'fixture-stale'}]});
+  await refresh(true);
+  assert.equal(panel.children.length,1);
+  assert.match(panel.children[0].text,/неизвестно/i);
+  supplied=()=>({accounts:[{id:'fixture'},{id:'fixture'}]});
+  await refresh(true);
+  assert.equal(panel.children.length,1);
+  assert.match(panel.children[0].text,/неизвестно/i);
+  supplied=()=>({accounts:[{id:'fixture-current'}],protection:true});
+  await refresh(true);
+  assert.equal(panel.children.length,2);
+  assert.equal(panel.children[1].account.id,'fixture-current');
+  assert.deepEqual(calls,['read','read','read','read']);
 });
 
 test('refused discard and cancel preserve unsaved draft and never make a request',async()=>{
@@ -417,4 +407,160 @@ test('refused discard and cancel preserve unsaved draft and never make a request
   assert.equal(ui.nodes['api-key'].value,'synthetic-draft');
   assert.equal(ui.nodes.connections.hidden,false);
   assert.equal(ui.nodes.usage.hidden,true);
+});
+
+test('unchanged or malformed new-save acknowledgement is not confirmation',async()=>{
+  let requested;
+  const ui=mount((method,input)=>{
+    if(method==='view')return makeView([connection]);
+    if(method==='save'){requested=clone(input);return makeView([connection]);}
+    throw Error('unexpected');
+  });
+  await settle();ui.nodes.add.onclick();
+  ui.nodes.enabled.checked=false;
+  await submit(ui);await settle();
+  assert.equal(requested.id,null);
+  assert.equal(requested.enabled,false);
+  assert.deepEqual(ui.calls,['view','save']);
+  assert.match(ui.nodes.status.textContent,/not confirmed|could not confirm|unknown/i);
+  assert.doesNotMatch(ui.nodes.status.textContent,/^Saved\.|New local settings saved/);
+  const bad=mount(method=>method==='view'?makeView():null);
+  await settle();bad.nodes.add.onclick();await submit(bad);await settle();
+  assert.match(bad.nodes.status.textContent,/unknown|not confirmed/i);
+  assert.doesNotMatch(bad.nodes.status.textContent,/^Saved\.|New local settings saved/);
+});
+
+test('text-edited model values reach a submit before blur',async()=>{
+  let requested;
+  const ui=mount((method,input)=>{
+    if(method==='view')return makeView();
+    if(method==='save'){requested=clone(input);return makeView([{...connection,models:input.models}]);}
+    throw Error('unexpected');
+  });
+  await settle();ui.nodes.add.onclick();
+  const field=all(ui.nodes.models).find(n=>n.tagName==='INPUT'&&n.value===model.id);
+  field.value='fixture-unblurred';field.emit('input');
+  await submit(ui);await settle();
+  assert.equal(requested.models[0].id,'fixture-unblurred');
+});
+
+test('malformed or ambiguous local views remain unavailable',async()=>{
+  const malformed = [
+    {...makeView(),presets:'invalid'},makeView([connection,connection]), {...makeView(),version:2},
+    {...makeView(),preferred:{constructor:'fixture'}}, {...makeView(),efforts:['anything']},
+    makeView([{...connection,endpoint:'file:///fixture'}]),
+    makeView([{...connection,endpoint:'https://name:secret@example.invalid/api',hasKey:true}]),
+    makeView([{...connection,endpoint:'http://localhost:1/api//'}]),
+    makeView([{...connection,models:[{...model,efforts:['invalid']}]}]),
+    makeView([{...connection,models:[model,{...model,id:' synthetic '}]}]),
+  ];
+  for(const value of malformed){
+    const ui=mount(()=>value);await settle();
+    assert.equal(ui.nodes.add.disabled,true);
+    assert.equal(ui.nodes.editor.hidden,true);
+    assert.match(ui.nodes.status.textContent,/unknown|failed/i);
+  }
+});
+
+test('invalid usage metrics are unknown instead of numeric looking results',async()=>{
+  const ui=mount(method=>method==='view'?makeView():{providers:makeView(),nativeStatus:'known',native:[{
+    id:'fixture-invalid-metrics',label:'Fixture',usageWindows:{fiveHour:{usedPercent:'invalid'},weekly:{usedPercent:-50}},
+  }]});
+  await settle();await ui.nodes['usage-tab'].onclick();await settle();
+  const shown=text(ui.nodes['usage-cards']);
+  assert.doesNotMatch(shown,/NaN%|150%/);
+  assert.match(shown,/Unknown/);
+  assert.doesNotMatch(shown,/Use this account/);
+  assert.deepEqual(ui.calls,['view','usage']);
+});
+
+test('unknown native usage is not silently interpreted as an empty account list',async()=>{
+  const ui=mount(method=>method==='view'?makeView():{providers:makeView(),nativeStatus:'unknown',native:[{id:'stale-fixture',label:'stale-fixture'}]});
+  await settle();await ui.nodes['usage-tab'].onclick();await settle();
+  assert.match(text(ui.nodes['usage-cards']),/unknown|unconfirmed/i);
+  assert.doesNotMatch(text(ui.nodes['usage-cards']),/stale-fixture/);
+  assert.deepEqual(ui.calls,['view','usage']);
+});
+
+test('saved check status with missing or future time is unknown, never claimed passed',async()=>{
+  const values=[
+    {...connection,status:'ready',checkedAt:null},
+    {...connection,status:'ready',checkedAt:0},
+    {...connection,status:'ready',checkedAt:Date.now()+60_000},
+    {...connection,status:'offline',checkedAt:null},
+  ];
+  for(const entry of values){
+    const ui=mount(()=>makeView([entry]));await settle();
+    assert.match(text(ui.nodes.cards),/Last check unknown/);
+    assert.doesNotMatch(text(ui.nodes.cards),/Last check passed|Last check failed/);
+    const refresh=all(ui.nodes.cards).find(n=>n.tagName==='BUTTON'&&n.textContent==='Refresh models');
+    assert.equal(refresh.disabled,true);
+    await refresh.onclick();
+    assert.deepEqual(ui.calls,['view']);
+  }
+});
+
+test('existing edit and replacement-key operations are unavailable rather than acting on cached metadata',async()=>{
+  const old={...connection,hasKey:true};
+  const ui=mount(method=>{assert.equal(method,'view');return makeView([old]);});
+  await settle();
+  const edit=all(ui.nodes.cards).find(n=>n.tagName==='BUTTON'&&n.textContent==='Edit');
+  assert.equal(edit.disabled,true);
+  await edit.onclick();await settle();
+  assert.equal(ui.nodes.editor.hidden,true);
+  assert.equal(ui.nodes['api-key'].value,'');
+  assert.deepEqual(ui.calls,['view']);
+});
+
+test('read-only submenu hide and reopen never displays earlier records before refresh',async()=>{
+  const extract=(name,async=false)=>accountSrc.match(new RegExp((async?'async ':'')+'function '+name+'\\([^)]*\\) \\{[\\s\\S]*?\\n  \\}'))[0];
+  const classes=()=>{const set=new Set;return {add:x=>set.add(x),remove:x=>set.delete(x),contains:x=>set.has(x)}};
+  const panel={children:[{value:'stale-fixture'}],classList:classes(),get childElementCount(){return this.children.length},
+    replaceChildren(...children){this.children=children}};
+  const pending=deferred();
+  const context={panel,trigger:{classList:classes(),setAttribute(){}},currentMenu:{},isOpen:true,refreshToken:0,lastSignature:'old',
+    cancelHide(){},ensurePanel:()=>panel,el:(tag,cls,text)=>({tag,cls,text}),refreshPanel:()=>pending.promise};
+  const handlers=vm.runInNewContext(extract('hidePanel')+'\n'+extract('openPanel',true)+'\n({hidePanel,openPanel})',context);
+  handlers.hidePanel();assert.deepEqual(panel.children,[]);
+  const opening=handlers.openPanel();
+  assert.equal(panel.children.length,1);
+  assert.doesNotMatch(JSON.stringify(panel.children),/stale-fixture/);
+  pending.resolve();await opening;
+});
+
+
+test('catalog and verification controls stay disabled through load, draft, save and tab changes',async()=>{
+  const ui=mount(method=>{
+    if(method==='view')return makeView();
+    if(method==='save')return makeView([connection]);
+    if(method==='usage')return {providers:makeView([connection]),nativeStatus:'unknown',native:[]};
+    throw Error('unexpected operation');
+  });
+  const check=async()=>{
+    assert.equal(ui.nodes['refresh-registry'].disabled,true);
+    assert.equal(ui.nodes.discover.disabled,true);
+    const previous=ui.calls.slice();
+    await ui.nodes['refresh-registry'].onclick();await ui.nodes.discover.onclick();
+    assert.deepEqual(ui.calls,previous);
+  };
+  await settle();await check();ui.nodes.add.onclick();await check();
+  await submit(ui);await settle();await check();
+  await ui.nodes['usage-tab'].onclick();await settle();await check();
+  ui.nodes['connections-tab'].onclick();await check();
+});
+
+test('a valid historical check is not current availability, and disabled connections show Disabled',async()=>{
+  const ui=mount(()=>makeView([
+    {...connection,status:'ready',checkedAt:1},
+    {...connection,id:'old-offline',status:'offline',checkedAt:1},
+    {...connection,id:'disabled',enabled:false,status:'ready',checkedAt:1},
+  ]));
+  await settle();
+  const shown=text(ui.nodes.cards);
+  assert.match(shown,/Last check passed/);assert.match(shown,/Last check failed/);assert.match(shown,/Disabled/);
+  assert.match(ui.nodes.status.textContent,/saved checks, not current availability/);
+  for(const card of ui.nodes.cards.children) for(const b of all(card).filter(n=>n.tagName==='BUTTON')) {
+    assert.equal(b.disabled,true);await b.onclick();
+  }
+  assert.deepEqual(ui.calls,['view']);
 });

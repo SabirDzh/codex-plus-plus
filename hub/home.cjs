@@ -8,17 +8,27 @@ const markerContents = '{"version":2,"imported":false}';
 const legacyEmptyMarker = '{"version":1,"imported":false}';
 const maxMarkerBytes = 4096;
 
+// A drive-letter spelling and POSIX permission modes do not establish local
+// volume identity or private Windows ACLs. This source-only revision has no
+// reviewed native verifier for those properties or atomic profile ownership
+// checks on other platforms. This source-only revision never attempts actual
+// profile writes/activation; no caller-controlled override is provided.
+// The isolated test runner exercises the remaining logic in a fixture-only VM.
+function assertWritableProfileIsolation(_destination) {
+  throw Error('Profile initialization is disabled without verified native filesystem isolation (local volume identity and private ownership/ACLs).');
+}
+
 function absolutePath(value, label) {
   if (typeof value !== 'string' || !path.isAbsolute(value) || value.includes('\0'))
     throw Error(label + ' must be a fully qualified absolute path.');
   if (process.platform === 'win32') {
-    // A drive-local path, not a current-drive-relative, device, UNC or ADS path.
+    // A drive-letter spelling only; locality is not established by syntax.
     const parts = value.slice(3).split(/[\\/]/);
     if (!/^[a-z]:[\\/]/i.test(value) || parts.some((part, index) =>
       (!part && index !== parts.length - 1) || part === '.' || part === '..' ||
       /[\x00-\x1f\x7f:*?"<>|]/.test(part) || /[. ]$/.test(part) ||
       /^(?:CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$|CLOCK\$)$/i.test(part.split('.')[0].trimEnd())))
-      throw Error(label + ' must be an unambiguous local Windows path.');
+      throw Error(label + ' must be an unambiguous drive-letter Windows path.');
   }
   return path.resolve(value);
 }
@@ -35,10 +45,9 @@ function canonical(target) {
   let current = target;
   const suffix = [];
   for (;;) {
-    try {
-      const resolved = path.join(fs.realpathSync.native(current), ...suffix);
-      return process.platform === 'win32' ? resolved.toLowerCase() : resolved;
-    } catch (error) {
+    let resolved;
+    try { resolved = fs.realpathSync.native(current); }
+    catch (error) {
       // Only a genuinely absent component can have a non-existent ancestor.
       // Access failures and dangling links are not absence.
       if (error.code !== 'ENOENT' || statIfPresent(current)) throw error;
@@ -46,19 +55,51 @@ function canonical(target) {
       if (parent === current) throw Error('Cannot resolve home path: its filesystem root is unavailable.');
       suffix.unshift(path.basename(current));
       current = parent;
+      continue;
     }
+    // Compare actual directory identities, not a JavaScript case-folded path.
+    // NTFS case equivalence need not equal JavaScript Unicode lowercasing,
+    // and different spellings/drive aliases can refer to the same directory.
+    const ancestors = [];
+    for (let candidate = resolved;; candidate = path.dirname(candidate)) {
+      const stat = fs.statSync(candidate, { bigint: true });
+      if (!stat.isDirectory() || stat.dev === 0n || stat.ino === 0n)
+        throw Error('Cannot establish an unambiguous home directory identity.');
+      ancestors.push(stat);
+      if (path.dirname(candidate) === candidate) break;
+    }
+    return { ancestors, suffix };
   }
 }
 
-function contains(parent, child) {
-  const relative = path.relative(parent, child);
-  return relative === '' || (!relative.startsWith('..' + path.sep) && relative !== '..' && !path.isAbsolute(relative));
+function unresolvedOverlap(a, b) {
+  if (!sameFile(a.ancestors[0], b.ancestors[0])) return false;
+  // Neither absent suffix has an identity yet. On Windows, compare only
+  // simple ASCII names; an unresolved Unicode/short-name component is not
+  // proven distinct merely because its JavaScript spelling differs.
+  for (let index = 0; index < Math.min(a.suffix.length, b.suffix.length); index++) {
+    const x = a.suffix[index], y = b.suffix[index];
+    if (x === y) continue;
+    if (process.platform === 'win32') {
+      if (/[^\x20-\x7e]|~/.test(x) || /[^\x20-\x7e]|~/.test(y))
+        throw Error('Cannot prove missing Windows home paths are separate.');
+      if (x.toLowerCase() === y.toLowerCase()) continue;
+    }
+    return false;
+  }
+  return true;
 }
 
 function assertSeparate(source, destination) {
+  // Even metadata inspection requires a verified isolation boundary.
+  assertWritableProfileIsolation(source);
+  assertWritableProfileIsolation(destination);
   const a = canonical(absolutePath(source, 'Source home'));
   const b = canonical(absolutePath(destination, 'Destination home'));
-  if (contains(a, b) || contains(b, a))
+  const contains = (parent, child) => parent.suffix.length === 0 &&
+    child.ancestors.some(stat => sameFile(stat, parent.ancestors[0]));
+  if (contains(a, b) || contains(b, a) ||
+      (a.suffix.length && b.suffix.length && unresolvedOverlap(a, b)))
     throw Error('Codex++ home must be separate from the original CODEX_HOME.');
 }
 
@@ -76,7 +117,7 @@ function assertDirectPath(target) {
     const stat = statIfPresent(current);
     if (stat?.isSymbolicLink()) throw Error('Destination home must not use a symbolic link or junction.');
     if (stat && !stat.isDirectory()) throw Error('Destination home must be a directory.');
-    if (stat && (missing || stat.ino === 0n)) throw Error('Destination home is ambiguous or changed during validation.');
+    if (stat && (missing || stat.dev === 0n || stat.ino === 0n)) throw Error('Destination home is ambiguous or changed during validation.');
     if (!stat) missing = true;
     snapshot.push({ current, stat });
   }
@@ -85,7 +126,8 @@ function assertDirectPath(target) {
 
 function sameFile(a, b) {
   // Node numeric Stats may round distinct 64-bit filesystem identities.
-  return typeof a.ino === 'bigint' && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
+  return typeof a.ino === 'bigint' && typeof a.dev === 'bigint' &&
+    a.ino !== 0n && a.dev !== 0n && a.dev === b.dev && a.ino === b.ino;
 }
 
 function assertStablePath(snapshot) {
@@ -97,9 +139,13 @@ function assertStablePath(snapshot) {
   }
 }
 
+function sameMarkerData(a, b) {
+  return a.isFile() && b.isFile() && sameFile(a, b) &&
+    a.size === b.size && a.mtimeNs === b.mtimeNs;
+}
+
 function markerUnchanged(a, b) {
-  return a.isFile() && b.isFile() && a.nlink === 1n && b.nlink === 1n &&
-    sameFile(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+  return a.nlink === 1n && b.nlink === 1n && sameMarkerData(a, b) && a.ctimeNs === b.ctimeNs;
 }
 
 function readMarker(destination, snapshot) {
@@ -132,13 +178,13 @@ function readMarker(destination, snapshot) {
         !named || !markerUnchanged(named, opened))
       throw Error('Invalid or changed Codex++ home marker; profile has not been changed.');
     assertStablePath(snapshot);
-    raw = buffer.subarray(0, length).toString('utf8').trim();
+    raw = buffer.subarray(0, length).toString('utf8');
   } finally { fs.closeSync(fd); }
 
   // Only markers issued by clean initialization are accepted. Existing automatic
   // imports may contain credentials, cloud identifiers or live runtime state.
   // Never delete, re-import or activate them silently.
-  if (raw === markerContents || raw === legacyEmptyMarker) return;
+  if (raw === markerContents + '\n' || raw === legacyEmptyMarker + '\n') return;
   let value;
   try { value = JSON.parse(raw); }
   catch { throw Error('Invalid Codex++ home marker; profile has not been changed.'); }
@@ -149,8 +195,35 @@ function readMarker(destination, snapshot) {
 
 function prepareDestination(source, destination) {
   destination = absolutePath(destination, 'Destination home');
+  assertWritableProfileIsolation(destination);
   assertSeparate(source, destination);
   return { destination, snapshot: assertDirectPath(destination) };
+}
+
+function assertFreshEntries(destination, snapshot, expected) {
+  assertStablePath(snapshot);
+  const entries = fs.readdirSync(destination);
+  assertStablePath(snapshot);
+  const expectedNames = new Set(expected);
+  if (entries.length !== expectedNames.size || entries.some(name => !expectedNames.has(name)))
+    throw Error('Unexpected concurrent data in a newly created Codex++ home; initialization refused.');
+}
+
+function removeOwnedLink(target, snapshot, expected, removedOtherLink = false) {
+  if (!target || !expected) return false;
+  try {
+    assertStablePath(snapshot);
+    const current = statIfPresent(target);
+    if (!current || !sameMarkerData(current, expected)) return false;
+    // A confirmed unlink of our other hardlink can legitimately change ctime
+    // and link count, but any other observed mutation means preserve the file.
+    const unchanged = current.nlink === expected.nlink && current.ctimeNs === expected.ctimeNs;
+    const ownUnlink = removedOtherLink && expected.nlink === 2n && current.nlink === 1n;
+    if (!unchanged && !ownUnlink) return false;
+    assertStablePath(snapshot);
+    fs.unlinkSync(target);
+    return true;
+  } catch { return false; /* preserve unknown state */ }
 }
 
 function createCleanHome(destination, snapshot) {
@@ -161,7 +234,7 @@ function createCleanHome(destination, snapshot) {
     assertStablePath(snapshot);
     fs.mkdirSync(entry.current, { mode: 0o700 });
     const created = statIfPresent(entry.current);
-    if (!created?.isDirectory() || created.isSymbolicLink() || created.ino === 0n)
+    if (!created?.isDirectory() || created.isSymbolicLink() || created.dev === 0n || created.ino === 0n)
       throw Error('Destination home parent changed during initialization.');
     entry.stat = created;
     assertStablePath(snapshot);
@@ -173,12 +246,15 @@ function createCleanHome(destination, snapshot) {
   let directory;
   let temporary;
   let temporaryStat;
+  let publishedStat;
+  let temporaryUnlinked = false;
+  const markerPath = path.join(destination, marker);
   try {
     directory = statIfPresent(destination);
-    if (!directory?.isDirectory() || directory.isSymbolicLink() || directory.ino === 0n)
+    if (!directory?.isDirectory() || directory.isSymbolicLink() || directory.dev === 0n || directory.ino === 0n)
       throw Error('Destination home changed during initialization.');
     snapshot.at(-1).stat = directory;
-    assertStablePath(snapshot);
+    assertFreshEntries(destination, snapshot, []);
     temporary = path.join(destination, '.home-marker-' + randomUUID() + '.tmp');
     const fd = fs.openSync(temporary, 'wx', 0o600);
     try {
@@ -186,39 +262,53 @@ function createCleanHome(destination, snapshot) {
       assertStablePath(snapshot);
       fs.writeFileSync(fd, markerContents + '\n');
       fs.fsyncSync(fd);
+      const written = fs.fstatSync(fd, { bigint: true });
+      if (!written.isFile() || written.nlink !== 1n || !sameFile(written, temporaryStat) ||
+          written.size !== BigInt(Buffer.byteLength(markerContents + '\n')))
+        throw Error('Temporary Codex++ home marker changed during writing.');
+      temporaryStat = written;
     } finally { fs.closeSync(fd); }
 
-    // Publish a complete marker atomically without overwriting any existing
-    // marker. An interrupted initialization remains uninitialized (fail closed).
-    assertStablePath(snapshot);
+    // Publish a complete marker without overwriting any existing marker.
+    // Recheck newly created contents before and after publication; these
+    // path-based checks detect observed races, not arbitrary hostile replacement.
+    assertFreshEntries(destination, snapshot, [path.basename(temporary)]);
     const currentTemporary = statIfPresent(temporary);
-    if (!currentTemporary?.isFile() || currentTemporary.nlink !== 1n || !sameFile(currentTemporary, temporaryStat))
+    if (!currentTemporary || !markerUnchanged(currentTemporary, temporaryStat))
       throw Error('Temporary Codex++ home marker changed during initialization.');
     assertStablePath(snapshot);
-    fs.linkSync(temporary, path.join(destination, marker));
+    fs.linkSync(temporary, markerPath);
     assertStablePath(snapshot);
-    const published = statIfPresent(path.join(destination, marker));
+    const published = statIfPresent(markerPath);
     const linkedTemporary = statIfPresent(temporary);
-    if (!published?.isFile() || !linkedTemporary?.isFile() || published.nlink !== 2n ||
-        linkedTemporary.nlink !== 2n || !sameFile(published, temporaryStat) || !sameFile(linkedTemporary, temporaryStat))
+    if (!published || !linkedTemporary || published.nlink !== 2n || linkedTemporary.nlink !== 2n ||
+        !sameMarkerData(published, temporaryStat) || !sameMarkerData(linkedTemporary, temporaryStat) ||
+        published.ctimeNs !== linkedTemporary.ctimeNs)
       throw Error('Codex++ home marker changed during publication.');
+    publishedStat = published;
+    temporaryStat = linkedTemporary;
+    assertFreshEntries(destination, snapshot, [path.basename(temporary), marker]);
     assertStablePath(snapshot);
     fs.unlinkSync(temporary);
-    temporaryStat = null;
+    temporaryUnlinked = true;
+    assertStablePath(snapshot);
+    const singleLink = statIfPresent(markerPath);
+    if (!singleLink || singleLink.nlink !== 1n || !sameMarkerData(singleLink, publishedStat))
+      throw Error('Codex++ home marker changed after publication.');
+    publishedStat = singleLink;
+    assertFreshEntries(destination, snapshot, [marker]);
     readMarker(destination, snapshot);
+    assertFreshEntries(destination, snapshot, [marker]);
+    const finalMarker = statIfPresent(markerPath);
+    if (!finalMarker || !markerUnchanged(finalMarker, publishedStat))
+      throw Error('Codex++ home marker changed during final verification.');
+    assertStablePath(snapshot);
   } catch (error) {
-    // Clean up only files we created and only this empty directory. If anything
-    // has changed or another writer has placed data inside, leave it untouched.
-    if (temporaryStat) {
-      try {
-        assertStablePath(snapshot);
-        const current = statIfPresent(temporary);
-        if (current?.isFile() && sameFile(current, temporaryStat)) {
-          assertStablePath(snapshot);
-          fs.unlinkSync(temporary);
-        }
-      } catch { /* preserve unknown state */ }
-    }
+    // A failed final verification must not be committed as a reusable clean
+    // marker. Revoke only our own published link if its identity is still
+    // established; never remove an unknown marker or any concurrent data.
+    const removedPublished = removeOwnedLink(markerPath, snapshot, publishedStat, temporaryUnlinked);
+    removeOwnedLink(temporary, snapshot, temporaryStat, removedPublished);
     if (directory) {
       try {
         assertStablePath(snapshot);
@@ -250,15 +340,28 @@ function initialize({ source = originalHome(), destination, importHistory = fals
 function dataDirectory(argv = process.argv, env = process.env) {
   // Only the exact explicit spelling recognized by the launcher is accepted.
   // Never guess a profile or silently override a conflicting inherited value.
-  if (!Array.isArray(argv) || argv.some(arg => typeof arg !== 'string'))
+  const switchPattern = /^(?:--|-|\/)(user-data-dir|single-argument)(?:=|$)/i;
+  // Chromium trims native arguments (including Windows Unicode whitespace).
+  // Reject ambiguous alternative spellings and shell single-argument syntax
+  // rather than guessing which profile the native application would select.
+  const trimNative = value => value.replace(/^[\s\u0085\u180e]+|[\s\u0085\u180e]+$/gu, '');
+  if (!Array.isArray(argv) || !argv.length ||
+      argv.some(arg => typeof arg !== 'string' || arg.includes('\0')) ||
+      !trimNative(argv[0]) || switchPattern.test(trimNative(argv[0])) || trimNative(argv[0]) === '--')
     throw Error('Invalid --user-data-dir arguments.');
   const values = [];
   let terminated = false;
-  for (const arg of argv) {
-    if (arg === '--') terminated = true;
-    if (!/^--user-data-dir(?:=|$)/i.test(arg)) continue;
-    if (terminated || !arg.startsWith('--user-data-dir='))
-      throw Error('Use one explicit --user-data-dir=<absolute-profile-path> argument.');
+  for (const raw of argv.slice(1)) {
+    const arg = trimNative(raw);
+    if (arg === '--') {
+      if (raw !== arg) throw Error('Ambiguous --user-data-dir argument terminator.');
+      terminated = true;
+      continue;
+    }
+    const match = switchPattern.exec(arg);
+    if (!match) continue;
+    if (terminated || raw !== arg || !arg.startsWith('--user-data-dir='))
+      throw Error('Use one explicit --user-data-dir=<absolute-profile-path> argument; ambiguous native switches are not allowed.');
     values.push(arg.slice('--user-data-dir='.length));
   }
   if (values.length !== 1) throw Error('Exactly one explicit --user-data-dir profile is required.');
@@ -267,14 +370,15 @@ function dataDirectory(argv = process.argv, env = process.env) {
     throw Error('--user-data-dir must identify a profile directory, not its filesystem root.');
   if (env.USER_DATA_DIR !== undefined) {
     const inherited = absolutePath(env.USER_DATA_DIR, 'USER_DATA_DIR profile');
-    const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
-    if (normalize(selected) !== normalize(inherited))
+    // An inherited profile conflict must fail closed. Case-folding by
+    // JavaScript can collapse different paths on an actual NTFS volume.
+    if (selected !== inherited)
       throw Error('USER_DATA_DIR disagrees with the explicit --user-data-dir profile.');
   }
   return selected;
 }
 
-// Exported clean initialization remains available for synthetic source tests.
+// The fixture-only VM exercises clean initialization; production always refuses.
 function initializeEmpty(destination, { source = originalHome() } = {}) {
   const prepared = prepareDestination(source, destination);
   return createCleanHome(prepared.destination, prepared.snapshot);
@@ -283,12 +387,13 @@ function initializeEmpty(destination, { source = originalHome() } = {}) {
 function activate({ argv = process.argv, env = process.env, defaultHome = path.join(os.homedir(), '.codex') } = {}) {
   const data = dataDirectory(argv, env);
   const destination = path.join(data, 'codex-home');
+  assertWritableProfileIsolation(destination);
   const original = absolutePath(defaultHome, 'Original home');
   // Repeated activation may legitimately inherit this exact private home.
   // All other inherited homes must also be distinct, before any writes.
   if (env.CODEX_HOME !== undefined) {
     const inherited = absolutePath(env.CODEX_HOME, 'Inherited CODEX_HOME');
-    if (canonical(inherited) !== canonical(destination)) assertSeparate(inherited, destination);
+    if (inherited !== destination) assertSeparate(inherited, destination);
   }
   initialize({ source: original, destination });
   env.USER_DATA_DIR = data;

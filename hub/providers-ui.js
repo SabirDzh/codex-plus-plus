@@ -1,6 +1,5 @@
 const $ = (id) => document.getElementById(id);
 let view = null,
-  editing = null,
   models = [],
   busy = false,
   dirty = false,
@@ -23,7 +22,7 @@ async function call(method, ...args) {
   if (isDisposed()) throw Error("Provider settings closed.");
   const r = await window.providers.call(method, ...args);
   if (isDisposed()) throw Error("Provider settings closed.");
-  if (!r?.ok) throw Error("Operation failed.");
+  if (r?.ok !== true || !Object.hasOwn(r, "data")) throw Error("Operation failed.");
   return r.data;
 }
 function lockControls() {
@@ -35,9 +34,12 @@ function lockControls() {
 }
 function syncAvailability() {
   if (busy) return;
-  for (const id of ["add", "refresh-registry", "refresh-usage", "usage-tab"]) {
+  for (const id of ["add", "refresh-usage", "usage-tab"]) {
     $(id).disabled = !view;
   }
+  // The source-only candidate cannot confirm that a stale card still identifies
+  // the user-approved destination; never enable catalog or live checks.
+  for (const id of ["refresh-registry", "discover"]) $(id).disabled = true;
   $("retry-view").hidden = Boolean(view);
   for (const id of ["connections", "usage", "editor"]) $(id).setAttribute("aria-busy", "false");
 }
@@ -51,7 +53,6 @@ function discardEditor() {
   $("enabled").checked = false;
   $("editor").hidden = true;
   $("models").replaceChildren();
-  editing = null;
   models = [];
   dirty = false;
 }
@@ -77,12 +78,67 @@ function invalidateView() {
   discardEditor();
   $("catalog-info").textContent = "Status unknown";
   $("conversation-status").textContent = "External conversation sending is disabled. Local configuration status is unknown.";
-  $("cards").replaceChildren(el("p", "Stored configuration is unavailable. Refresh local state before making changes.", "danger"));
+  $("cards").replaceChildren(el("p", "Stored configuration is unavailable or its state is unconfirmed. No provider operations are available until a safe local state is confirmed.", "danger"));
   $("usage-cards").replaceChildren();
 }
+const record = value => value !== null && typeof value === "object" && !Array.isArray(value);
+const nonempty = value => typeof value === "string" && Boolean(value.trim());
+const identifier = value => typeof value === "string" && /^[a-zA-Z0-9_-]{1,100}$/.test(value) &&
+  !Object.hasOwn(Object.prototype, value) && value !== "prototype";
+const textValue = (value, max = 160) => nonempty(value) && value.length <= max && !/[\x00-\x1f]/.test(value);
+const protocol = value => ["responses", "chat", "anthropic"].includes(value);
+const validEfforts = ["none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"];
+const validTimestamp = value => value == null || (Number.isSafeInteger(value) && value >= 0);
+function validModel(m, publicReadback) {
+  return record(m) && textValue(m.id, 200) && textValue(m.label) && protocol(m.protocol) &&
+    (!publicReadback || m.id.trim() === m.id && m.label.trim() === m.label) &&
+    Array.isArray(m.efforts) && m.efforts.every(e => validEfforts.includes(e)) &&
+    (!publicReadback || new Set(m.efforts).size === m.efforts.length) &&
+    (m.defaultEffort == null ? (!publicReadback || m.efforts.length === 0) : m.efforts.includes(m.defaultEffort)) &&
+    Number.isInteger(m.contextWindow) && m.contextWindow >= 1024 && m.contextWindow <= 4000000 &&
+    typeof m.enabled === "boolean" && ["supported", "images", "tools"].every(key =>
+      (!publicReadback && m[key] === undefined) || typeof m[key] === "boolean") &&
+    (!publicReadback || Object.hasOwn(m, "requestProfile")) && (m.requestProfile == null || identifier(m.requestProfile));
+}
+function validModels(value, publicReadback = false) {
+  return Array.isArray(value) && value.length <= 500 && value.every(m => validModel(m, publicReadback)) &&
+    new Set(value.map(m => m.id.trim())).size === value.length;
+}
+function canonicalEndpoint(value) {
+  if (!nonempty(value) || value.length > 2048 || /[\x00-\x1f\x7f\\]/.test(value)) return null;
+  const raw = value.trim();
+  const authority = raw.match(/^[a-z]+:\/\/([^/?#]*)/i)?.[1];
+  if (!authority || /\s/.test(raw) || authority.includes("@")) return null;
+  try {
+    const u = new URL(raw);
+    if (u.username || u.password || u.href.includes("?") || u.href.includes("#") || u.pathname.endsWith("//")) return null;
+    if (u.protocol !== "https:" && !(u.protocol === "http:" && ["127.0.0.1", "localhost", "[::1]"].includes(u.hostname))) return null;
+    return u.href.replace(/\/$/, "");
+  } catch { return null; }
+}
+function validPreset(id, p) {
+  return record(p) && textValue(p.name) && p.name.trim() === p.name && typeof p.endpoint === "string" &&
+    (p.endpoint ? canonicalEndpoint(p.endpoint) === p.endpoint : id === "custom") && protocol(p.protocol) &&
+    ["local", "opencode", "supported"].every(key => typeof p[key] === "boolean") &&
+    typeof p.note === "string" && p.note.length <= 800 && !/[\x00-\x1f]/.test(p.note) &&
+    validModels(p.models, true);
+}
+function validConnection(c, presets) {
+  return record(c) && identifier(c.id) && identifier(c.providerId) && Object.hasOwn(presets, c.providerId) &&
+    textValue(c.label) && c.label.trim() === c.label && typeof c.endpoint === "string" && canonicalEndpoint(c.endpoint) === c.endpoint &&
+    typeof c.enabled === "boolean" && typeof c.hasKey === "boolean" &&
+    (new URL(c.endpoint).protocol !== "https:" || c.hasKey) && validModels(c.models, true) &&
+    ["untested", "ready", "offline"].includes(c.status) && Object.hasOwn(c, "checkedAt") && validTimestamp(c.checkedAt);
+}
 function acceptView(next) {
-  if (!next || !Array.isArray(next.connections) || !next.presets ||
-      !next.preferred || typeof next.registry?.revision !== "string")
+  if (!record(next) || next.version !== 1 || !Array.isArray(next.connections) || !record(next.presets) ||
+      !record(next.preferred) || !Object.entries(next.preferred).every(([p,id]) => identifier(p) && (id === null || identifier(id))) ||
+      typeof next.registry?.revision !== "string" || !/^(?:[0-9a-f]{40}|unknown)$/i.test(next.registry.revision) ||
+      !Array.isArray(next.efforts) || next.efforts.length !== validEfforts.length || !next.efforts.every((e,i) => e === validEfforts[i]) ||
+      next.conversationSending?.available !== false ||
+      !Object.entries(next.presets).every(([id, p]) => identifier(id) && validPreset(id, p)) ||
+      !next.connections.every(c => validConnection(c, next.presets)) ||
+      new Set(next.connections.map(c => c.id)).size !== next.connections.length)
     throw Error("Invalid local configuration response.");
   view = next;
 }
@@ -107,11 +163,19 @@ async function run(fn) {
     if (!isDisposed()) syncAvailability();
   }
 }
-function button(label, fn) {
+function unavailableButton(label, reason) {
   const b = el("button", label);
   b.type = "button";
-  b.onclick = () => !view || busy ? false : run(fn);
+  b.disabled = true;
+  b.title = reason;
+  b.onclick = () => false;
   return b;
+}
+function savedCheckLabel(c) {
+  if (!c.enabled) return "Disabled";
+  if (c.status === "untested") return "Not tested";
+  if (!Number.isSafeInteger(c.checkedAt) || c.checkedAt <= 0 || c.checkedAt > Date.now()) return "Last check unknown";
+  return c.status === "ready" ? "Last check passed" : "Last check failed";
 }
 async function loadView() {
   acceptView(await call("view"));
@@ -126,7 +190,7 @@ function render() {
   $("catalog-info").textContent =
     `${Object.keys(view.presets).length} providers · ${view.registry.revision.slice(0, 8)}`;
   $("conversation-status").textContent =
-    "External conversation sending is disabled in this safety revision. Saving or checking a provider only manages settings; it does not authorize sending conversation history.";
+    "External conversation sending is disabled in this safety revision. Only new local settings may be saved. Existing connection edits/deletion, model checks and catalog updates are unavailable because their safety cannot be confirmed.";
   const root = $("cards");
   root.replaceChildren();
   if (!view.connections.length)
@@ -146,13 +210,7 @@ function render() {
       title,
       el(
         "span",
-        !c.enabled
-          ? "Disabled"
-          : c.status === "ready"
-            ? "Last check passed"
-            : c.status === "offline"
-              ? "Unavailable"
-              : "Not tested",
+        savedCheckLabel(c),
         "badge",
       ),
     );
@@ -167,29 +225,9 @@ function render() {
       card.append(el("p", "Last check reported an error.", "danger"));
     const actions = el("div", undefined, "actions");
     actions.append(
-      button("Edit", () => edit(c)),
-      button("Refresh models", () => {
-        if (!mayDiscard()) return;
-        discardEditor();
-        return verifyConnection(c.id);
-      }),
-    );
-    actions.append(
-      button("Delete connection", async () => {
-        if (
-          !mayDiscard() || !confirm(
-            c.label +
-              ": delete this connection? Existing chat history is retained. Sending external conversations remains disabled in this revision.",
-          )
-        )
-          return;
-        discardEditor();
-        acceptView(await call("remove", c.id));
-        render();
-        if (view.connections.some(entry => entry.id === c.id))
-          status("Deletion not confirmed. Refresh local state before retrying.", true);
-        else status("Connection deleted.");
-      }),
+      unavailableButton("Edit", "Editing an existing connection is disabled in this source-only revision."),
+      unavailableButton("Refresh models", "Live provider verification is disabled."),
+      unavailableButton("Delete connection", "Deletion is unavailable without an authoritative connection revision."),
     );
     card.append(actions);
     root.append(card);
@@ -231,7 +269,9 @@ function modelRows() {
       const l = el("label", label);
       const i = el("input");
       i.value = value;
-      i.onchange = () => onchange(i.value);
+      // A submit (including Enter) need not blur the currently edited text field.
+      i.addEventListener("input", () => { if (!busy) onchange(i.value); });
+      i.onchange = () => { if (!busy) onchange(i.value); };
       l.append(i);
       grid.append(l);
       return i;
@@ -301,12 +341,11 @@ function presetChanged() {
   models = structuredClone(p.models ?? []);
   modelRows();
 }
-function edit(c = null) {
+function edit() {
   if (isDisposed() || !view || !mayDiscard()) return;
   discardEditor();
-  editing = c?.id ?? null;
   $("editor").hidden = false;
-  $("edit-title").textContent = c ? "Edit connection" : "Connect provider";
+  $("edit-title").textContent = "Add local provider settings";
   $("provider").replaceChildren();
   const placeholder = new Option("Choose a provider", "");
   placeholder.disabled = true;
@@ -321,73 +360,21 @@ function edit(c = null) {
     o.disabled = p.supported === false;
     $("provider").append(o);
   }
-  const selected = c?.providerId ?? "opencode-go";
+  const selected = "opencode-go";
   $("provider").value = view.presets[selected]?.supported !== false && view.presets[selected] ? selected : "";
   presetChanged();
-  if (c) {
-    $("label").value = c.label;
-    $("endpoint").value = c.endpoint;
-    models = structuredClone(c.models);
-    modelRows();
-  }
   $("api-key").value = "";
-  $("api-key").placeholder = c?.hasKey
-    ? "Leave blank to keep the saved key"
-    : "Key is encrypted on this computer";
-  $("enabled").checked = c?.enabled ?? true;
+  $("api-key").placeholder = "Key is encrypted on this computer";
+  $("enabled").checked = true;
   $("editor").scrollIntoView({ block: "nearest" });
   lockControls();
 }
-function applyStoredConnection(c) {
-  if (!c || !view?.presets[c.providerId]) {
-    discardEditor();
-    return false;
-  }
-  editing = c.id;
-  $("provider").value = c.providerId;
-  $("label").value = c.label;
-  $("endpoint").value = c.endpoint;
-  $("enabled").checked = c.enabled;
-  $("api-key").value = "";
-  $("api-key").placeholder = c.hasKey ? "Leave blank to keep the saved key" : "Key is encrypted on this computer";
-  models = structuredClone(c.models);
-  dirty = false;
-  modelRows();
-  return true;
-}
-async function verifyConnection(id, saved = false) {
-  try {
-    acceptView(await call("discover", id));
-    const c = view.connections.find(entry => entry.id === id);
-    if (editing === id && !$("editor").hidden) applyStoredConnection(c);
-    render();
-    if (c?.enabled && c.status === "ready")
-      status(saved ? "Saved. Last verification passed; future availability is not guaranteed." :
-        "Last verification passed; future availability is not guaranteed.");
-    else status((saved ? "Saved. " : "") + "Verification did not confirm a ready connection.", true);
-  } catch {
-    if (isDisposed()) return;
-    // Discovery can change stored status before returning an error. Re-read only
-    // local state; do not repeat the remote verification or claim save failed.
-    try {
-      acceptView(await call("view"));
-      const c = view.connections.find(entry => entry.id === id);
-      if (editing === id && !$("editor").hidden) applyStoredConnection(c);
-      render();
-      status((saved ? "Saved. " : "") + "Verification failed. Local configuration reread; current availability is unconfirmed.", true);
-    } catch {
-      if (isDisposed()) return;
-      invalidateView();
-      status((saved ? "Saved. " : "") + "Verification failed and local status is unknown. Refresh local state.", true);
-    }
-  }
-}
-function submitForm(discover = false) {
+function submitForm() {
   if (busy || isDisposed() || !view || $("editor").hidden) return false;
   // Native validity must be checked before fields are disabled by run().
   if (!$("form").reportValidity()) return false;
   const input = {
-    id: editing,
+    id: null,
     providerId: $("provider").value,
     label: $("label").value,
     endpoint: $("endpoint").value,
@@ -395,10 +382,18 @@ function submitForm(discover = false) {
     enabled: $("enabled").checked,
     models: structuredClone(models),
   };
-  return run(() => save(input, discover));
+  if (!Object.hasOwn(view.presets, input.providerId) || view.presets[input.providerId].supported === false ||
+      !nonempty(input.label) || !canonicalEndpoint(input.endpoint) || !validModels(input.models) ||
+      new Set(input.models.map(m => m.id.trim())).size !== input.models.length) {
+    status("Settings are incomplete or invalid. Review the draft before saving.", true);
+    return false;
+  }
+  return run(() => save(input));
 }
-async function save(input, discover) {
+async function save(input) {
+  if (input.id !== null) throw Error("Existing connection edits are disabled.");
   const previousIds = new Set(view.connections.map(c => c.id));
+  const expectedKey = Boolean(input.apiKey.trim());
   let result;
   try {
     result = await call("save", input);
@@ -411,25 +406,32 @@ async function save(input, discover) {
     acceptView(result);
   } catch {
     invalidateView();
-    status("Saved. Local status is unknown; refresh local state before further changes.", true);
+    status("Save was not confirmed. Local status is unknown; refresh local state before further changes.", true);
     return;
   }
-  const matches = input.id
-    ? view.connections.filter(c => c.id === input.id)
-    : view.connections.filter(c => !previousIds.has(c.id));
+  const matches = view.connections.filter(c => !previousIds.has(c.id));
   // Do not infer ownership of a concurrent new connection from list order.
   const c = matches.length === 1 ? matches[0] : null;
+  // Compare only effective local settings, never secret material in a readback.
+  const effectiveModels = list => JSON.stringify(list.map(m => ({
+    id: m.id.trim(), label: m.label.trim(), protocol: m.protocol,
+    efforts: [...new Set(m.efforts)], defaultEffort: m.defaultEffort ?? m.efforts[0] ?? null,
+    enabled: m.enabled === true, contextWindow: m.contextWindow,
+    images: m.images === true, tools: m.tools !== false, supported: m.supported !== false,
+    requestProfile: m.requestProfile ?? null,
+  })));
   if (!c || c.providerId !== input.providerId ||
-      c.endpoint !== input.endpoint.trim().replace(/\/$/, "") ||
-      c.label !== input.label.trim() || !applyStoredConnection(c)) {
+      c.endpoint !== canonicalEndpoint(input.endpoint) ||
+      c.label !== input.label.trim() || c.enabled !== input.enabled || c.hasKey !== expectedKey ||
+      !validModels(input.models) || effectiveModels(c.models) !== effectiveModels(input.models)) {
     discardEditor();
     render();
-    status("Saved. Could not identify the exact connection safely; review local configuration before verifying.", true);
+    status("Save not confirmed. Could not identify the exact saved settings safely; review local configuration before verifying.", true);
     return;
   }
+  discardEditor();
   render();
-  status("Settings saved. External conversation sending remains disabled.");
-  if (discover) await verifyConnection(c.id, true);
+  status("New local settings saved. Live verification and external conversation sending remain disabled.");
 }
 function metric(root, label, value) {
   const item = el("div", undefined, "metric");
@@ -437,6 +439,9 @@ function metric(root, label, value) {
   item.append(el("strong", String(value)), el("small", label));
   root.append(item);
 }
+const finitePercent = value => typeof value === "number" && Number.isFinite(value) && value >= 0 && value <= 100;
+const finiteCount = value => Number.isSafeInteger(value) && value >= 0;
+const remainingPercent = value => finitePercent(value) ? `${100 - value}%` : "Unknown";
 async function usage() {
   status("Refreshing usage…");
   const data = await call("usage");
@@ -444,12 +449,16 @@ async function usage() {
   render();
   const root = $("usage-cards");
   root.replaceChildren();
-  for (const a of data.native) {
+  const nativeKnown = data.nativeStatus === "known" && Array.isArray(data.native) &&
+    data.native.every(a => record(a) && nonempty(a.id)) &&
+    new Set(data.native.map(a => a.id)).size === data.native.length;
+  if (!nativeKnown) root.append(el("p", "Native account information is unknown. No account state was confirmed.", "danger"));
+  for (const a of nativeKnown ? data.native : []) {
     const card = el("article", undefined, "card");
     card.append(
       el(
         "h3",
-        `${a.label ?? a.email ?? "ChatGPT account"} · ${a.planType ?? "ChatGPT"}`,
+        `${nonempty(a.label) ? a.label : nonempty(a.email) ? a.email : "ChatGPT account"} · ${nonempty(a.planType) ? a.planType : "ChatGPT"}`,
       ),
     );
     if (a.usageError) card.append(el("p", "Usage check reported an error.", "danger"));
@@ -459,18 +468,15 @@ async function usage() {
       ["weekly", "Weekly remaining"],
     ]) {
       const w = a.usageWindows?.[key];
-      if (w?.usedPercent != null)
-        metric(metrics, label, `${100 - w.usedPercent}%`);
+      if (w != null)
+        metric(metrics, label, remainingPercent(w.usedPercent));
     }
-    if (!metrics.children.length && Number.isFinite(a.usedPercent))
-      metric(metrics, "Usage remaining", `${100-a.usedPercent}%`);
-    metric(metrics, "Reset credits", a.resetCredits ?? "Unknown");
+    if (!metrics.children.length)
+      metric(metrics, "Usage remaining", remainingPercent(a.usedPercent));
+    metric(metrics, "Reset credits", finiteCount(a.resetCredits) ? a.resetCredits : "Unknown");
     card.append(
       metrics,
-      button(a.active ? "Selected account ✓" : "Use this account", async () => {
-        await call("native-select", a.id);
-        await usage();
-      }),
+      el("p", a.active === true ? "Selected account (read-only)" : "Account information (read-only)"),
     );
     root.append(card);
   }
@@ -478,32 +484,33 @@ async function usage() {
     const card = el("article", undefined, "card");
     card.append(el("h3", c.label + " · " + providerName(c.providerId)));
     const metrics = el("div", undefined, "metrics");
-    metric(metrics, "Successful requests", c.usage?.requests ?? "Not measured yet");
+    metric(metrics, "Successful requests", finiteCount(c.usage?.requests) ? c.usage.requests : "Not measured yet");
     metric(
       metrics,
       "Input tokens",
-      c.usage?.metered ? c.usage.inputTokens : "Unknown",
+      c.usage?.metered === true && finiteCount(c.usage.inputTokens) ? c.usage.inputTokens : "Unknown",
     );
     metric(
       metrics,
       "Output tokens",
-      c.usage?.metered ? c.usage.outputTokens : "Unknown",
+      c.usage?.metered === true && finiteCount(c.usage.outputTokens) ? c.usage.outputTokens : "Unknown",
     );
-    for (const q of c.quota?.metrics ?? [])
-      metric(metrics, q.label, q.remainingPercent + "%");
+    for (const q of Array.isArray(c.quota?.metrics) ? c.quota.metrics : [])
+      if (record(q) && nonempty(q.label)) metric(metrics, q.label, finitePercent(q.remainingPercent) ? q.remainingPercent + "%" : "Unknown");
     card.append(
       metrics,
       el(
         "p",
-        c.quota?.status === "available"
-          ? "Remaining quota comes from the provider API; token counters track usage on this computer."
-          : "Token counters track usage on this computer. The provider's remaining quota and monetary balance are unknown.",
+        c.quota?.status === "available" && Array.isArray(c.quota.metrics) && c.quota.metrics.length &&
+          c.quota.metrics.every(q => record(q) && nonempty(q.label) && finitePercent(q.remainingPercent))
+          ? "Reported remaining quota comes from the provider API; token counters track usage on this computer."
+          : "Unconfirmed metrics are shown as Unknown. The provider's monetary balance is unknown.",
       ),
     );
     root.append(card);
   }
   lockControls();
-  status("Usage refreshed.");
+  status(nativeKnown ? "Usage response read. Unconfirmed metrics are shown as Unknown." : "Native account state is unknown. Provider settings read; unconfirmed metrics are shown as Unknown.", !nativeKnown);
 }
 $("add").onclick = () => { if (!busy && view) edit(); };
 $("cancel").onclick = () => {
@@ -529,7 +536,9 @@ $("form").onsubmit = (e) => {
   e.preventDefault();
   return submitForm();
 };
-$("discover").onclick = () => submitForm(true);
+$("discover").disabled = true;
+$("discover").title = "Live provider verification is unavailable in this source-only revision.";
+$("discover").onclick = () => false;
 $("add-model").onclick = () => {
   if (busy || !view || $("editor").hidden || !view.presets[$("provider").value]) return;
   const id = "model-" + (models.length + 1);
@@ -548,19 +557,14 @@ $("add-model").onclick = () => {
     enabled: false,
     images: false,
     tools: true,
+    supported: true,
+    requestProfile: null,
   });
   modelRows();
 };
-$("refresh-registry").onclick = () => {
-  if (busy || !view || !mayDiscard()) return false;
-  discardEditor();
-  return run(async () => {
-    status("Downloading the provider and model catalog…");
-    acceptView(await call("refresh-registry"));
-    render();
-    status("Catalog refreshed. Review any changes before sending data to a provider.");
-  });
-};
+$("refresh-registry").disabled = true;
+$("refresh-registry").title = "Catalog updates are unavailable in this source-only revision.";
+$("refresh-registry").onclick = () => false;
 $("refresh-usage").onclick = () => !view || busy ? false : run(usage);
 const tabs = ["connections-tab", "usage-tab"];
 function selectTab(id) {

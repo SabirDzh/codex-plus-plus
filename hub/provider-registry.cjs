@@ -1,7 +1,3 @@
-const fs = require("node:fs");
-const path = require("node:path");
-const zlib = require("node:zlib");
-const { userDataDir } = require("./store.cjs");
 const SOURCE = "duolahypercho/codex-router";
 const protocols = { "openai-responses": "responses", anthropic: "anthropic" };
 function normalize(documents, revision) {
@@ -103,18 +99,9 @@ function normalize(documents, revision) {
     providers,
   };
 }
+// The source-only candidate has no verified runtime provider storage.
 function read() {
-  try {
-    const data = JSON.parse(
-      fs.readFileSync(
-        path.join(userDataDir(), "provider-registry.json"),
-        "utf8",
-      ),
-    );
-    if (data.version === 1 && data.source === SOURCE && data.providers)
-      return data;
-  } catch {}
-  return require("./provider-registry.json");
+  throw Error("Provider catalog storage is disabled in this source-only safety revision.");
 }
 function tarDocuments(buffer) {
   const files = [];
@@ -146,59 +133,7 @@ function tarDocuments(buffer) {
     throw Error("The catalog source license has changed; update stopped.");
   return files;
 }
-async function bounded(url, max) {
-  const r = await fetch(url, {
-    headers: {
-      "User-Agent": "CodexPlusPlus-ProviderCatalog",
-      Accept: "application/vnd.github+json",
-    },
-    signal: AbortSignal.timeout(60000),
-    redirect: "error",
-  });
-  if (!r.ok) throw Error("Katalog sunucusu HTTP " + r.status);
-  let size = 0;
-  const parts = [];
-  for await (const part of r.body) {
-    size += part.length;
-    if (size > max) throw Error("Catalog exceeds the size limit.");
-    parts.push(part);
-  }
-  return Buffer.concat(parts);
-}
-let refreshing;
-function refresh() {
-  return (refreshing ??= (async () => {
-    const meta = JSON.parse(
-      (
-        await bounded(
-          "https://api.github.com/repos/" + SOURCE + "/commits/main",
-          2000000,
-        )
-      ).toString(),
-    );
-    if (!/^[a-f0-9]{40}$/.test(meta.sha))
-      throw Error("Invalid catalog version.");
-    const current = read();
-    if (current.revision === meta.sha) return current;
-    const archive = await bounded(
-      "https://codeload.github.com/" + SOURCE + "/tar.gz/" + meta.sha,
-      50 * 1024 * 1024,
-    );
-    const data = normalize(
-      tarDocuments(
-        zlib.gunzipSync(archive, { maxOutputLength: 160 * 1024 * 1024 }),
-      ),
-      meta.sha,
-    );
-    const target = path.join(userDataDir(), "provider-registry.json");
-    fs.mkdirSync(userDataDir(), { recursive: true });
-    fs.writeFileSync(target + ".tmp", JSON.stringify(data, null, 2), {
-      mode: 0o600,
-    });
-    fs.renameSync(target + ".tmp", target);
-    return data;
-  })().finally(() => {
-    refreshing = null;
-  }));
+async function refresh() {
+  throw Error("Provider catalog refresh is disabled in this source-only safety revision.");
 }
 module.exports = { normalize, read, refresh, tarDocuments };

@@ -1,8 +1,10 @@
 const providers = require("./providers.cjs");
 
 // Settings-only discovery remains separate; no conversation relay is started.
-function headers(c, session, protocol) {
+function headers(c, preset, session, protocol) {
   const key = providers.secret(c);
+  if (typeof key !== "string" || key.length > 8192 || /[\x00-\x1f\x7f]/.test(key) || (c.secret && !key))
+    throw Error("Invalid saved key.");
   const h = {
     "Content-Type": "application/json",
     "User-Agent": "CodexPlusPlus/1.0",
@@ -13,60 +15,50 @@ function headers(c, session, protocol) {
     else h.Authorization = "Bearer " + key;
   }
   if (protocol === "anthropic") h["anthropic-version"] = "2023-06-01";
-  if (providers.PRESETS[c.providerId]?.opencode)
+  if (preset.opencode)
     h["x-opencode-session"] = session;
   return h;
 }
 async function discover(id) {
   // Validate persisted metadata again before decrypting any key or issuing GET.
   // Old or malformed store entries are not trusted merely because an ID matches.
-  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id))
-    throw Error("Invalid connection ID.");
-  const matches = providers.read().connections.filter((c) => c?.id === id);
-  if (matches.length !== 1) throw Error("Connection not found or ambiguous.");
-  const c = matches[0];
-  try {
-    if (typeof c.endpoint !== "string" ||
-        providers.endpoint(c.endpoint) !== c.endpoint ||
-        typeof c.providerId !== "string" ||
-        !/^[a-zA-Z0-9_-]{1,100}$/.test(c.providerId) ||
-        (c.secret != null && typeof c.secret !== "string") ||
-        !Array.isArray(c.models) ||
-        c.models.some((m) => !m || typeof m.id !== "string"))
-      throw Error("Invalid persisted connection.");
-  } catch {
-    throw Error("Invalid persisted connection. Review the saved settings.");
-  }
-  const expectedSnapshot = JSON.stringify(c);
+  const { connection: c, preset, expectedSnapshot, expectedPreset } = providers.discoverySettings(id);
   const models = [];
   try {
     const r = await fetch(c.endpoint + "/models", {
       headers: headers(
         c,
+        preset,
         "codexpp-model-discovery",
         c.providerId === "anthropic" ? "anthropic" : "responses",
       ),
       signal: AbortSignal.timeout(20000),
       redirect: "error",
     });
-    if (!r.ok) throw Error("Model list request failed: HTTP " + r.status);
+    if (r?.ok !== true) throw Error("Model list request failed.");
     const data = await r.json();
-    const list = data.data ?? data.models;
-    if (!Array.isArray(list) || list.length > 5000)
+    if (!data || typeof data !== "object" || Array.isArray(data) ||
+        Number(Object.hasOwn(data, "data")) + Number(Object.hasOwn(data, "models")) !== 1)
       throw Error("Invalid model list.");
-    const preset = providers.PRESETS[c.providerId] ?? {};
+    const list = data.data ?? data.models;
+    if (!Array.isArray(list) || !list.length || list.length > 500)
+      throw Error("Invalid model list.");
     const curated = preset.models ?? [];
-    const old = new Map(c.models.map((m) => [m.id, m]));
+    const old = new Map(c.models.map((m) => [m.id, providers.model(m)]));
     const seen = new Set();
-    for (const item of list.slice(0, 500)) {
-      const modelId = String(item.id ?? item.name ?? "");
-      if (!modelId || modelId.length > 200 || seen.has(modelId)) continue;
-      seen.add(modelId);
+    for (const item of list) {
+      if (!item || typeof item !== "object" || Array.isArray(item)) throw Error("Invalid model entry.");
+      const modelId = Object.hasOwn(item, "id") ? item.id : item.name;
+      if (typeof modelId !== "string" || modelId.trim() !== modelId ||
+          !modelId || modelId.length > 200 || /[\x00-\x1f\x7f]/.test(modelId) || seen.has(modelId) ||
+          (item.name != null && (typeof item.name !== "string" || !item.name.trim() || item.name.length > 160 || /[\x00-\x1f\x7f]/.test(item.name))) ||
+          (item.context_length != null && (!Number.isInteger(item.context_length) || item.context_length < 1024 || item.context_length > 4000000)))
+        throw Error("Invalid or ambiguous model entry.");
       const previous = old.get(modelId);
       const known = curated.find((k) => k.id === modelId);
       const definition = {
         id: modelId,
-        label: String(item.name ?? modelId).slice(0, 160),
+        label: (item.name ?? modelId).slice(0, 160),
         protocol: preset.protocol ?? "responses",
         efforts: [],
         defaultEffort: null,
@@ -82,8 +74,12 @@ async function discover(id) {
         definition.efforts.includes(previous.defaultEffort)
       )
         definition.defaultEffort = previous.defaultEffort;
-      models.push(providers.model(definition));
+      const normalized = providers.model(definition);
+      if (normalized.id !== modelId || seen.has(normalized.id)) throw Error("Ambiguous model list.");
+      seen.add(normalized.id);
+      models.push(normalized);
     }
+    if (c.models.some(m => !seen.has(m.id))) throw Error("Existing models were omitted.");
   } catch {
     // Only the same unchanged connection may receive a failure status.
     // Do not persist remote-provided error text.
@@ -91,21 +87,20 @@ async function discover(id) {
       status: "offline",
       checkedAt: Date.now(),
       lastError: "Connection validation failed.",
-    }, expectedSnapshot);
+    }, expectedSnapshot, expectedPreset);
     throw Error(
       "Unable to reach the provider. Check the endpoint and API key.",
     );
   }
   // The check and write are synchronous on the final store read. A response
   // against prior settings cannot overwrite any edited/deleted connection.
-  providers.update(id, {
+  return providers.update(id, {
     models,
     status: "ready",
     checkedAt: Date.now(),
     lastError: null,
     cooldownUntil: null,
-  }, expectedSnapshot);
-  return providers.view();
+  }, expectedSnapshot, expectedPreset);
 }
 // No caller-provided thread ID or unbound ticket establishes trusted consent
 // for the full conversation. Disable dispatch at every public entry point,
@@ -122,4 +117,4 @@ function bind() {
 function stop() {
   // The conversation server is intentionally never created.
 }
-module.exports = { start, prepare, bind, stop, discover, headers };
+module.exports = { start, prepare, bind, stop, discover };

@@ -4,7 +4,6 @@
   globalThis.__cxpAccountsSubmenuInstalled = true;
 
   const CSS = `
-  [role="menu"] [data-cxp-account-row-hidden="true"] { display: none !important; }
   .cxp-accounts-trigger {
     display: flex; align-items: center; gap: 8px;
     margin: 2px 4px; padding: 6px 8px; border-radius: 6px;
@@ -33,13 +32,6 @@
     box-sizing: border-box;
   }
   .cxp-acct-panel.open { display: grid; }
-  .cxp-acct-vault {
-    grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between;
-    gap: 8px; padding: 7px 10px; border-radius: 7px; color: inherit;
-    font: inherit; font-size: 13px; text-align: left; cursor: pointer; background: transparent;
-  }
-  .cxp-acct-vault:hover { background: var(--color-surface-tertiary, #2c2d30); }
-  .cxp-acct-vault[aria-checked="true"] span { color: var(--color-chart-green, #30b87a); }
   .cxp-acct-panel::before { content: ""; position: absolute; left: -14px; top: 0; bottom: 0; width: 14px; }
   .cxp-acct-card {
     min-width: 0; padding: 10px; border-radius: 10px;
@@ -56,16 +48,13 @@
     display: flex; align-items: center; justify-content: center;
     font-size: 9px; line-height: 1; font-weight: 500;
   }
-  .cxp-acct-main { flex: 1; min-width: 0; cursor: pointer; }
-  .cxp-acct-main:focus-visible, .cxp-acct-logout:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
+  .cxp-acct-main { flex: 1; min-width: 0; }
   .cxp-acct-name-row { display: flex; align-items: center; min-width: 0; gap: 4px; }
   .cxp-acct-name { font-size: 13px; font-weight: 500; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .cxp-acct-plan { flex: none; font-size: 11px; color: var(--color-text-secondary, #aaa); white-space: nowrap; }
   .cxp-acct-email { display: block; margin-top: 1px; font-size: 10px; line-height: 1.3; color: var(--color-text-secondary, #a0a0a4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .cxp-acct-badge { flex: none; font-size: 9px; line-height: 14px; padding: 0 4px; border-radius: 4px; border: 1px solid var(--color-border-subtle, #3a3b3d); color: var(--color-text-secondary, #aaa); }
   .cxp-acct-actions { display: flex; align-items: center; gap: 5px; flex: none; color: var(--color-text-secondary, #aaa); }
-  .cxp-acct-logout { width: 24px; height: 24px; padding: 0; background: none; border: none; color: inherit; display: flex; align-items: center; justify-content: center; border-radius: 4px; cursor: pointer; opacity: .75; }
-  .cxp-acct-logout:hover { opacity: 1; background: rgba(255,255,255,.08); }
   .cxp-acct-check { display: flex; align-items: center; color: var(--color-text-primary, #eee); }
   .cxp-acct-usage { display: flex; gap: 6px; min-width: 0; }
   .cxp-acct-status { font-size: 11px; line-height: 15px; color: var(--color-text-secondary, #aaa); }
@@ -122,9 +111,7 @@
     path.setAttribute('stroke-width', '1.5');
     path.setAttribute('stroke-linecap', 'round');
     path.setAttribute('stroke-linejoin', 'round');
-    path.setAttribute('d', kind === 'logout'
-      ? 'M12.25 6.25V4.75h-7.5v10.5h7.5v-1.5M8.75 10h8.5M14.75 7.5L17.25 10l-2.5 2.5'
-      : kind === 'check'
+    path.setAttribute('d', kind === 'check'
         ? 'M4.5 10.5l3.5 3.5 7.5-8'
         : 'M7.25 9.25a2.5 2.5 0 1 0 0-5 2.5 2.5 0 0 0 0 5ZM2.75 16c.55-2.1 2.05-3.3 4.5-3.3s3.95 1.2 4.5 3.3M13 8.5a2 2 0 1 0 0-4M14.25 11.6c1.4.25 2.4 1.1 2.9 2.6');
     svg.appendChild(path);
@@ -132,7 +119,7 @@
   }
 
   function isProfileMenu(menu) {
-    return Boolean(menu && menu.querySelector('[style*="--color-chart"]') && /Usage remaining|4 connected|Аккаунт/i.test(menu.innerText || ''));
+    return Boolean(menu && menu.querySelector('[style*="--color-chart"]') && /Usage remaining|\b\d+ connected\b|Аккаунт/i.test(menu.innerText || ''));
   }
 
   function findProfileMenu() {
@@ -141,7 +128,8 @@
 
   function planLabel(value) {
     if (!value) return '';
-    return PLANS[String(value).toLowerCase()] || String(value);
+    const key = String(value).toLowerCase();
+    return Object.hasOwn(PLANS, key) ? PLANS[key] : String(value);
   }
 
   function resetLabel(value) {
@@ -184,8 +172,9 @@
   }
 
   function leftPercent(window) {
-    return typeof window?.usedPercent === 'number' && Number.isFinite(window.usedPercent)
-      ? Math.max(0, Math.min(100, 100 - window.usedPercent))
+    return typeof window?.usedPercent === 'number' && Number.isFinite(window.usedPercent) &&
+      window.usedPercent >= 0 && window.usedPercent <= 100
+      ? 100 - window.usedPercent
       : null;
   }
 
@@ -199,7 +188,7 @@
     const pause = account.pause;
     if (pause?.kind === 'denied') return 'Сервис ограничил доступ. Проверьте аккаунт.';
     if (pause?.kind === 'reauth' || account.sessionUnavailable) return 'Нужен повторный вход';
-    if (pause?.until) return 'Пауза до ' + resetLabel(pause.until);
+    if (pause?.until) return resetLabel(pause.until) ? 'Пауза до ' + resetLabel(pause.until) : 'Время окончания паузы неизвестно';
     if (account.usageRestricted) return 'Сервис ограничил использование подписки';
     if (account.usageError) return measured ? 'Последний замер. Обновить не удалось.' : 'Лимиты временно недоступны';
     return measured ? '' : 'Лимиты пока не получены';
@@ -252,30 +241,18 @@
 
     const top = el('div', 'cxp-acct-top');
     const main = el('div', 'cxp-acct-main');
-    // Only the explicitly labelled account-name target may select; the rest is read-only.
-    main.dataset.cxpAccountCard = account.id;
-    main.setAttribute('role', 'button');
-    main.setAttribute('aria-label', 'Выбрать аккаунт');
-    main.tabIndex = 0;
+    // This supplementary panel is informational only. Native stock controls stay in place.
     const nameRow = el('div', 'cxp-acct-name-row');
     const plan = planLabel(account.planType);
     const title = account.label || account.email || account.id;
     nameRow.append(el('span', 'cxp-acct-name', title));
     if (plan) nameRow.append(el('span', 'cxp-acct-plan', plan));
     nameRow.title = plan ? `${title} · ${plan}` : title;
-    if (context.threadId && account.id === context.pinnedId) nameRow.append(el('span', 'cxp-acct-badge', 'Закреплён'));
     if (account.id === context.activeId) nameRow.append(el('span', 'cxp-acct-badge', 'Активен'));
     main.append(nameRow);
     if (account.email) main.append(el('span', 'cxp-acct-email', account.email));
 
     const actions = el('div', 'cxp-acct-actions');
-    const logout = el('button', 'cxp-acct-logout');
-    logout.type = 'button';
-    logout.title = 'Log out';
-    logout.setAttribute('aria-label', 'Выйти из аккаунта');
-    logout.dataset.cxpAccountLogout = account.id;
-    logout.append(svgIcon('logout'));
-    actions.append(logout);
     if (account.id === context.defaultId) {
       const check = el('span', 'cxp-acct-check');
       check.append(svgIcon('check'));
@@ -289,7 +266,8 @@
       usage.append(context.viewMode === 'bars' ? makeUsageBar(entry, index) : makeUsageCard(entry));
     });
     if (usage.childElementCount) card.append(usage);
-    const label = status(account, usage.childElementCount > 0);
+    const measured = windowsOf(account).some(entry => leftPercent(entry.window) !== null);
+    const label = status(account, measured);
     if (label) {
       const notice = el('div', 'cxp-acct-status', label);
       if (account.pause || account.usageError || account.usageRestricted) notice.dataset.warning = 'true';
@@ -301,30 +279,14 @@
   function ensurePanel() {
     if (panel) return panel;
     panel = el('div', 'cxp-acct-panel');
+    panel.id = 'cxp-readonly-accounts';
+    panel.setAttribute('role', 'region');
+    panel.setAttribute('aria-label', 'Сведения об аккаунтах, только чтение');
     panel.dataset.cxpAccountsPanel = 'true';
     panel.addEventListener('pointerenter', cancelHide);
     panel.addEventListener('pointerleave', scheduleHide);
-    panel.addEventListener('keydown', (event) => {
-      if (!event.isTrusted || event.repeat || (event.key !== 'Enter' && event.key !== ' ')) return;
-      const target = event.target instanceof Element ? event.target : null;
-      const logout = target?.closest('[data-cxp-account-logout]');
-      const card = target?.closest('[data-cxp-account-card]');
-      // Native sign-out button activates through its trusted click on release.
-      if (logout || !card) return;
-      event.preventDefault();
-      event.stopPropagation();
-      doSelect(card.dataset.cxpAccountCard);
-    });
     document.body.appendChild(panel);
     return panel;
-  }
-
-  function showError(message) {
-    ensurePanel();
-    const old = panel.querySelector('.cxp-accounts-error');
-    if (old) old.remove();
-    panel.append(el('div', 'cxp-accounts-error', message || 'Не удалось выполнить действие'));
-    positionPanel();
   }
 
   function positionPanel() {
@@ -348,60 +310,42 @@
     if (!isOpen) return;
     const token = ++refreshToken;
     const api = globalThis.__codexpp;
-    if (!api) return;
     let view = null;
-    let routing = null;
-    try { view = api.accountsSync?.() ?? null; } catch {}
-    try { routing = await Promise.resolve(api.routingView?.()); } catch {}
+    try { view = api?.accountsSync?.() ?? null; } catch {}
     if (!isOpen || token !== refreshToken) return;
-    const threadId = globalThis.__cxpActiveThreadId ?? null;
-    const accounts = Array.isArray(view?.accounts) ? view.accounts : [];
-    const owner = threadId && routing?.threadOwner ? routing.threadOwner[threadId] ?? null : null;
+    const usable = view && !view.storageError && Array.isArray(view.accounts) &&
+      view.accounts.every(account => account && typeof account === 'object' && !Array.isArray(account) &&
+        typeof account.id === 'string' && Boolean(account.id.trim()) &&
+        ['label','email','planType'].every(key => account[key] == null || typeof account[key] === 'string')) &&
+      new Set(view.accounts.map(account => account.id)).size === view.accounts.length;
+    const accounts = usable ? view.accounts : [];
     let viewMode = 'cards';
     try { viewMode = localStorage.getItem('codexpp.usageView') === 'bars' ? 'bars' : 'cards'; } catch {}
-    const signature = JSON.stringify({
-      threadId,
-      defaultId: view?.defaultAccountId ?? null,
-      activeId: view?.activeAccountId ?? null,
-      storageError: view?.storageError ?? null,
-      protection: view?.protection,
-      owner,
-      viewMode,
-      accounts: accounts.map((account) => [account.id, account.label, account.email, account.planType, account.usedPercent, account.usageWindows, account.usageError, account.pause, account.sessionUnavailable, account.usageRestricted]),
-    });
+    let signature;
+    try {
+      signature = JSON.stringify({usable:Boolean(usable), defaultId:usable ? view.defaultAccountId : null,
+        activeId:usable ? view.activeAccountId : null, viewMode,
+        accounts:accounts.map(account => [account.id, account.label, account.email, account.planType,
+          account.usedPercent, account.resetAt, account.windowMins, account.usageWindows, account.usageError,
+          account.pause, account.sessionUnavailable, account.usageRestricted])});
+    } catch { signature = null; }
     if (!force && signature === lastSignature) {
       positionPanel();
       return;
     }
     lastSignature = signature;
-    const defaultId = view?.defaultAccountId ?? view?.activeAccountId ?? accounts[0]?.id ?? null;
-    const pinnedId = owner && accounts.some((account) => account.id === owner) ? owner : null;
     ensurePanel();
     panel.replaceChildren();
-    if (view?.storageError) panel.append(el('div', 'cxp-accounts-error', 'Не удалось прочитать список аккаунтов. Сохранённые данные не изменены.'));
-    else if (!accounts.length) panel.append(el('div', 'cxp-accounts-empty', 'Нет подключённых аккаунтов'));
-    accounts.forEach((account, index) => {
-      panel.append(makeAccountCard(account, index, { threadId, pinnedId, defaultId, activeId: view?.activeAccountId, viewMode }));
-    });
-    if (typeof view?.protection === 'boolean' && api.owl) {
-      const button = el('button', 'cxp-acct-vault', 'Шифрование аккаунтов');
-      button.type = 'button';
-      button.setAttribute('role', 'switch');
-      button.setAttribute('aria-checked', String(view.protection));
-      button.title = 'Защита списка аккаунтов через Связку ключей macOS';
-      button.append(el('span', '', view.protection ? 'Включено' : 'Выключено'));
-      button.addEventListener('pointerdown', event => event.stopPropagation());
-      button.addEventListener('click', async event => {
-        event.stopPropagation();
-        button.disabled = true;
-        try {
-          await api.owl('protect-accounts', !view.protection);
-          await refreshPanel(true);
-        } catch {
-          showError('Не удалось изменить шифрование. Проверьте доступ к Связке ключей.');
-        } finally { button.disabled = false; }
-      });
-      panel.append(button);
+    if (!usable || signature === null) panel.append(el('div', 'cxp-accounts-error', 'Не удалось подтвердить список аккаунтов. Состояние неизвестно.'));
+    else {
+      panel.append(el('div', 'cxp-accounts-empty', 'Только чтение. Изменения аккаунтов здесь недоступны.'));
+      if (!accounts.length) panel.append(el('div', 'cxp-accounts-empty', 'Нет подключённых аккаунтов'));
+      const defaultId = accounts.some(account => account.id === view.defaultAccountId) ? view.defaultAccountId : null;
+      try {
+        accounts.forEach((account, index) => panel.append(makeAccountCard(account, index, {defaultId, activeId:view.activeAccountId, viewMode})));
+      } catch {
+        panel.replaceChildren(el('div', 'cxp-accounts-error', 'Не удалось подтвердить сведения об аккаунтах. Состояние неизвестно.'));
+      }
     }
     positionPanel();
   }
@@ -416,8 +360,14 @@
   function hidePanel() {
     cancelHide();
     isOpen = false;
+    ++refreshToken;
+    lastSignature = '';
     trigger?.classList.remove('open');
-    if (panel) panel.classList.remove('open');
+    trigger?.setAttribute('aria-expanded', 'false');
+    if (panel) {
+      panel.classList.remove('open');
+      if (panel.childElementCount) panel.replaceChildren();
+    }
   }
 
   function scheduleHide() {
@@ -432,84 +382,30 @@
   async function openPanel() {
     if (!trigger || !currentMenu) return;
     cancelHide();
+    if (isOpen) return;
     isOpen = true;
     trigger.classList.add('open');
-    ensurePanel().classList.add('open');
+    trigger.setAttribute('aria-expanded', 'true');
+    const target = ensurePanel();
+    target.replaceChildren(el('div', 'cxp-accounts-empty', 'Сведения уточняются…'));
+    target.classList.add('open');
     await refreshPanel(true);
   }
-
-  function closeMenu() {
-    const target = trigger || currentMenu;
-    target?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', keyCode: 27, which: 27, bubbles: true, cancelable: true }));
-    setTimeout(() => {
-      if (!currentMenu || !document.body.contains(currentMenu)) return;
-      document.body.dispatchEvent(new PointerEvent('pointerdown', { bubbles: true, cancelable: true, clientX: 1, clientY: 1 }));
-    }, 30);
-  }
-
-  async function doSelect(accountId) {
-    const api = globalThis.__codexpp;
-    if (!api || !accountId) return;
-    try {
-      const result = await globalThis.__cxpActivate?.(accountId);
-      if (!result) throw Error('Не удалось переключить аккаунт');
-      hidePanel();
-      closeMenu();
-    } catch (error) {
-      showError('Не удалось подтвердить переключение аккаунта. Проверьте его состояние в настройках.');
-    }
-  }
-
-  let logoutPending = false;
-  async function doLogout(accountId) {
-    if (!accountId || logoutPending) return;
-    if (typeof globalThis.__cxpSignOut !== 'function') {
-      showError('Выход недоступен в текущем контексте.');
-      return;
-    }
-    if (!confirm('Выйти из выбранного аккаунта?')) return;
-    logoutPending = true;
-    try {
-      await globalThis.__cxpSignOut(accountId);
-      await refreshPanel(true);
-    } catch {
-      showError('Не удалось подтвердить выход. Проверьте состояние в настройках.');
-    } finally {
-      logoutPending = false;
-    }
-  }
-
-  function onAccountClick(event) {
-    if (event.type !== 'click' || !event.isTrusted || event.button !== 0 || event.isPrimary === false) return;
-    if (!isOpen || !panel || !panel.classList.contains('open')) return;
-    const target = event.target instanceof Element ? event.target : null;
-    if (!target || !panel.contains(target)) return;
-    const logout = target.closest('[data-cxp-account-logout]');
-    const card = target.closest('[data-cxp-account-card]');
-    if (!logout && !card) return;
-    event.preventDefault();
-    event.stopPropagation();
-    event.stopImmediatePropagation();
-    if (logout) doLogout(logout.dataset.cxpAccountLogout);
-    else doSelect(card.dataset.cxpAccountCard);
-  }
-
-  document.addEventListener('click', onAccountClick, true);
 
   function decorateMenu(menu) {
     const root = menu.firstElementChild || menu;
     const rows = [...root.children].filter((node) => node.getAttribute('role') === 'menuitem' && node.querySelector('[style*="--color-chart"]'));
-    rows.forEach((row) => row.setAttribute('data-cxp-account-row-hidden', 'true'));
     let node = root.querySelector('[data-cxp-accounts-trigger]');
     if (!node) {
       node = el('div', 'cxp-accounts-trigger');
       node.dataset.cxpAccountsTrigger = 'true';
       node.setAttribute('role', 'button');
       node.tabIndex = 0;
-      node.setAttribute('aria-haspopup', 'true');
+      node.setAttribute('aria-expanded', 'false');
+      node.setAttribute('aria-controls', 'cxp-readonly-accounts');
       const icon = el('span', 'cxp-accounts-trigger-icon');
       icon.append(svgIcon('people'));
-      node.append(icon, el('span', 'cxp-accounts-trigger-label', 'Аккаунты'), el('span', 'cxp-accounts-trigger-count', rows.length), el('span', 'cxp-accounts-trigger-chevron', '›'));
+      node.append(icon, el('span', 'cxp-accounts-trigger-label', 'Сведения об аккаунтах'), el('span', 'cxp-accounts-trigger-count', rows.length), el('span', 'cxp-accounts-trigger-chevron', '›'));
       node.addEventListener('pointerenter', () => { cancelHide(); openPanel(); });
       node.addEventListener('pointerleave', scheduleHide);
       node.addEventListener('click', (event) => {
@@ -519,6 +415,9 @@
       });
       node.addEventListener('focus', () => { openPanel(); });
       node.addEventListener('keydown', (event) => {
+        if (event.key === 'Escape' && isOpen) {
+          event.preventDefault(); event.stopPropagation(); hidePanel(); return;
+        }
         if (event.key !== 'ArrowRight' && event.key !== 'Enter' && event.key !== ' ') return;
         event.preventDefault();
         event.stopPropagation();
@@ -536,15 +435,15 @@
   function sync() {
     const menu = findProfileMenu();
     if (!menu) {
+      hidePanel();
       currentMenu = null;
       trigger = null;
-      hidePanel();
       return;
     }
     if (menu !== currentMenu) {
+      hidePanel();
       currentMenu = menu;
       trigger = null;
-      hidePanel();
     }
     decorateMenu(menu);
     if (isOpen) {

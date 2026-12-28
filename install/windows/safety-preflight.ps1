@@ -13,17 +13,22 @@ function Test-SafetyAmbiguousDeviceOrAlias {
 
 function ConvertTo-SafetyDirectoryPath {
   param([string]$Candidate, [string]$Label)
-  if ([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate -notmatch '^[A-Za-z]:[\\/]') {
+  # PowerShell's default regex comparison is Unicode case-insensitive. A
+  # case-folded non-ASCII drive letter is not a Windows drive designator.
+  if ([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate -cnotmatch '^[A-Za-z]:[\\/]') {
     throw "$Label must be an explicit drive-qualified local path."
   }
 
   # Never use a relative path / the process working directory. Treat valid
   # square brackets literally, and reject wildcard and device path syntax.
-  $normalized = $Candidate.Replace('/', '\').TrimEnd('\')
+  $normalized = $Candidate.Replace('/', '\')
+  if ($normalized.EndsWith('\')) { $normalized = $normalized.Substring(0, $normalized.Length - 1) }
   if ($normalized.Length -le 2) { throw "$Label must not be a drive root." }
+  if ($normalized.Length -gt 32760) { throw "$Label exceeds the supported Windows path length." }
   foreach ($part in $normalized.Substring(3).Split('\')) {
-    if ([string]::IsNullOrEmpty($part) -or $part -eq '.' -or $part -eq '..' -or
-        $part -match '[<>:"|?*\x00-\x1f]' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or
+    if ($part.Length -gt 255) { throw "$Label contains an overlong path component." }
+    if ([string]::IsNullOrWhiteSpace($part) -or $part -eq '.' -or $part -eq '..' -or
+        $part -match '[<>:"|?*\x00-\x1f\x7f]' -or $part.EndsWith('.') -or $part.Trim() -cne $part -or
         (Test-SafetyAmbiguousDeviceOrAlias $part)) {
       throw "$Label contains an ambiguous or reserved path component."
     }
@@ -51,8 +56,8 @@ function Assert-SafetyDistinctPaths {
 function Assert-SafetyAppName {
   param([string]$AppName)
   if ([string]::IsNullOrWhiteSpace($AppName) -or $AppName.Length -gt 80 -or
-      $AppName -match '[\\/:*?"<>|\x00-\x1f]' -or
-      $AppName.EndsWith('.') -or $AppName.EndsWith(' ') -or
+      $AppName -match '[\\/:*?"<>|\x00-\x1f\x7f]' -or
+      $AppName.EndsWith('.') -or $AppName.Trim() -cne $AppName -or
       (Test-SafetyAmbiguousDeviceOrAlias $AppName)) {
     throw 'AppName must be a non-reserved single file name; no shortcut changes are supported.'
   }
@@ -95,16 +100,19 @@ function Assert-SafetyNotProtectedTarget {
   # proposed install/removal target. This is lexical only; nothing in either
   # directory is inspected here.
   $userRoot = [Environment]::GetFolderPath('UserProfile')
-  $engineRoots = @($env:CODEX_HOME)
+  $engineRoots = @()
+  $inherited = [Environment]::GetEnvironmentVariable('CODEX_HOME', 'Process')
+  if ($null -ne $inherited) {
+    try { $engineRoots += ConvertTo-SafetyDirectoryPath $inherited 'Inherited engine home' }
+    catch { throw 'Inherited engine home identity is unverified; path safety cannot be established.' }
+  }
   if (-not [string]::IsNullOrWhiteSpace($userRoot)) {
-    $engineRoots += Join-Path $userRoot '.codex'
+    try { $engineRoots += ConvertTo-SafetyDirectoryPath ([IO.Path]::Combine($userRoot, '.codex')) 'Default engine home' }
+    catch { throw 'Default engine home identity is unverified; path safety cannot be established.' }
+  } else {
+    throw 'Default engine home identity is unverified; path safety cannot be established.'
   }
   foreach ($protected in $engineRoots) {
-    if ([string]::IsNullOrWhiteSpace($protected)) { continue }
-    if ($protected -notmatch '^[A-Za-z]:[\\/]') {
-      throw 'Inherited engine home identity is unverified; path safety cannot be established.'
-    }
-    $protected = [IO.Path]::GetFullPath($protected.Replace('/', '\'))
     if ((Test-SafetyPathContains $Path $protected) -or (Test-SafetyPathContains $protected $Path)) {
       throw "$Label conflicts with a protected engine home."
     }
@@ -119,8 +127,17 @@ function Assert-SafetyLocalReadyDrive {
   if (-not $IsReady) { throw "$Label drive is not ready." }
 }
 
+function Assert-SafetyOrdinaryVolumeRoot {
+  param([IO.FileAttributes]$Attributes, [string]$Label)
+  if (($Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0 -or
+      ($Attributes -band [IO.FileAttributes]::Directory) -eq 0) {
+    throw "$Label drive root is not an ordinary directory."
+  }
+}
+
 function Get-SafetyDirectoryStatus {
   param([string]$Path, [string]$Label)
+  $Path = ConvertTo-SafetyDirectoryPath $Path $Label
   $root = [IO.Path]::GetPathRoot($Path)
   $drive = [IO.DriveInfo]::new($root)
   $driveType = $drive.DriveType
@@ -130,20 +147,33 @@ function Get-SafetyDirectoryStatus {
     $ready = $drive.IsReady
   }
   Assert-SafetyLocalReadyDrive $driveType $ready $Label
+  try { $rootAttributes = [IO.File]::GetAttributes($root) }
+  catch { throw "$Label drive root could not be inspected." }
+  Assert-SafetyOrdinaryVolumeRoot $rootAttributes $Label
 
   # Inspect ancestors in order. Do not follow a junction / symlink and do not
   # enumerate directory contents. A missing path is not proof of ownership.
   $current = $root
   foreach ($component in $Path.Substring($root.Length).Split('\')) {
-    $current = Join-Path -Path $current -ChildPath $component
+    # Native paths must never be interpreted relative to a PowerShell PSDrive
+    # (a same-letter local PSDrive may shadow the actual filesystem drive).
+    $current = [IO.Path]::Combine($current, $component)
     try {
-      $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
+      $attributes = [IO.File]::GetAttributes($current)
+    } catch [IO.FileNotFoundException], [IO.DirectoryNotFoundException] {
+      return 'absent-unverified'
     } catch {
-      if ($_.CategoryInfo.Category -eq [Management.Automation.ErrorCategory]::ObjectNotFound) {
-        return 'absent-unverified'
-      }
       throw "$Label could not be inspected without following an unknown path."
     }
+    if (($attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
+      throw "$Label uses a reparse point; ownership and path identity are unverified."
+    }
+    if (($attributes -band [IO.FileAttributes]::Directory) -eq 0) { throw "$Label is not a directory." }
+    try {
+      # Provider-qualified names bypass any PSDrive mapping. If the entry
+      # vanished since native inspection, fail closed rather than claim absence.
+      $item = Get-Item -LiteralPath ('Microsoft.PowerShell.Core\FileSystem::' + $current) -Force -ErrorAction Stop
+    } catch { throw "$Label could not be inspected without following an unknown path." }
     if ($item.PSProvider.Name -ne 'FileSystem' -or -not $item.PSIsContainer) {
       throw "$Label is not a directory."
     }

@@ -27,7 +27,7 @@
       <span id="catalog-info"></span>
     </nav>
     <div id="status" role="status" aria-live="polite"></div>
-    <p id="conversation-status" class="muted">External conversation sending is disabled in this safety revision.</p>
+    <p id="conversation-status" class="muted">External conversation sending is disabled in this safety revision. Runtime provider operations require isolated, verified local state.</p>
     <button type="button" id="retry-view" hidden>Refresh local configuration</button>
     <main>
       <section id="connections" role="tabpanel" aria-labelledby="connections-tab">
@@ -43,7 +43,7 @@
           <button id="refresh-usage">Refresh</button>
         </div>
         <p class="muted">
-          Subscription limits, reset credits, and API usage are shown separately.
+          Read-only information about reported subscription limits, reset credits, and API usage. Unknown values are not estimates.
         </p>
         <div id="usage-cards"></div>
       </section>
@@ -71,7 +71,7 @@
               spellcheck="false"
           /></label>
           <p id="provider-note" class="muted"></p>
-          <p class="muted">External providers can receive conversation context and tool results. Local execution does not mean local model processing. Review the destination before saving or sending any data.</p>
+          <p class="muted">External conversation sending is disabled in this safety revision. Provider operations remain unavailable when isolated local state cannot be verified.</p>
           <label
             >API key<input
               id="api-key"
