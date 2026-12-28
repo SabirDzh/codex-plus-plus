@@ -95,7 +95,7 @@ function Invoke-Patch {
   try { npm ci --ignore-scripts --no-audit --no-fund; if ($LASTEXITCODE -ne 0) { Die "npm ci failed" } }
   finally { Pop-Location }
   if (Test-Path "$SrcApp\resources\webview.asar") {
-    Info "patching two-archive ChatGPT 26.1215 build"
+    Info "patching supported two-archive ChatGPT build"
     if ($AllowUntestedSource) {
       Write-Host "    ! -AllowUntestedSource applies only to the legacy single-archive path; two-archive builds require exact hashes."
     }

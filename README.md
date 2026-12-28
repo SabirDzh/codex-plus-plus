@@ -12,9 +12,10 @@ curl -qfsSL https://github.com/SabirDzh/codex-plus-plus/releases/latest/download
 
 [Совместимость и устранение проблем](install/mac/friend.md) · [Пауза задач, пул подписок и Dots](README-26.1209.md)
 
-> **macOS · ChatGPT 26.1209.41427 / 26.1215.40051 / 26.1218.51550 · Windows · ChatGPT 26.1215 (x64, Store 2850.0 и 4371.0)**
+> **macOS · ChatGPT 26.1209.41427 / 26.1215.40051 / 26.1218.51550 · Windows · ChatGPT 26.1215 (x64, Store 2850.0 и 4371.0) / 26.1218 (Store 6710.0)**
 > Для этой локальной сборки см. [установку, проверку и ограничения](README-26.1209.md).
 > Для Windows 10/11 см. [сборку 26.1215 и пределы проверки](docs/windows-10-11-26.1215.md).
+> Windows 26.1218: [границы проверки совместимости](docs/COMPATIBILITY.md#two-archive-windows-build-261218).
 > Разбор смены подписки без рестарта и Dots: [исходники, логи, варианты исправления](docs/dots-and-runtime-switch.md).
 > Текст ниже описывает исходную версию проекта.
 

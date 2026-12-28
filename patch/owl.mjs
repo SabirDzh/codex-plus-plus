@@ -13,6 +13,8 @@ import { hosted } from './owl-host.mjs';
 import { executorSelector, patchLocalWork } from './owl-local-work.mjs';
 import { renderer } from './owl-renderer.mjs';
 import { updateWindowsIntegrityArchives } from './windows-integrity.mjs';
+import { windowsOwlProfiles } from './owl-windows-profiles.mjs';
+import { nativeAsarPath } from './lib/asar-paths.mjs';
 const [srcApp, destApp] = process.argv.slice(2).filter((arg) => !arg.startsWith('--'));
 const windowsLayout =
   fs.existsSync(path.join(srcApp, 'resources', 'app.asar')) &&
@@ -29,22 +31,7 @@ const hash = (data) => createHash('sha256').update(data).digest('hex');
 const digest = (file) => hash(getRawHeader(file).headerString);
 const metadata = windowsLayout ? null : readIntegrity(path.join(source, '..', 'Info.plist'));
 const packageVersion = JSON.parse(extractFile(path.join(source, 'app.asar'), 'package.json')).version;
-const profiles = windowsLayout ? {
-  '26.1215.22330': {
-    headerPicker: false,
-    hashes: {
-      'app.asar': '636b51878dab139640cfa0ec43fec228f7db9db53ced572a3db8e188374afee0',
-      'webview.asar': 'dc3edfb8de9da4f54f991f4b43f0a0fbb8e1b7eae78510e5c68de36f1269d4ce',
-    },
-  },
-  '26.1215.40051': {
-    headerPicker: false,
-    hashes: {
-      'app.asar': '51cab95d3b1654037425ff5e08daf706f14d0dfe9504f4f29581020720ae9615',
-      'webview.asar': 'e0f9cef95e44df62ee91c41cfe5b78b6fbd17ba1945da8918bcb6ea2b2276db9',
-    },
-  },
-} : {
+const profiles = windowsLayout ? windowsOwlProfiles : {
   '26.1218.51550': {
     headerPicker: 'shared',
     localWork: true,
@@ -172,7 +159,7 @@ try {
     const tmp = dst + '.new';
     await createPackageFromStreams(tmp, buildStreams(root, unpackedFiles, unpackedDirs));
     for (const [rel, checksum] of changed)
-      if (hash(extractFile(tmp, rel)) !== checksum) throw Error('Packed data mismatch ' + rel);
+      if (hash(extractFile(tmp, nativeAsarPath(rel))) !== checksum) throw Error('Packed data mismatch ' + rel);
     fs.renameSync(tmp, dst);
     fs.rmSync(tmp + '.unpacked', { recursive: true, force: true });
     const value = digest(dst);

@@ -29,7 +29,7 @@ Codex++ operates locally on your machine and divides its state between two direc
   - As a result, Apple notarization is invalidated and push notifications / certain sandbox IPC capabilities are disabled.
   - **Codex++ is designed for local, single-user use and is not intended for external binary distribution.**
 - **Windows**:
-  - The copied app binaries retain their original Authenticode signatures and run without requiring elevated package identity.
+  - The original Store package is unchanged. For two-archive builds, updating the copied ChatGPT.exe ASAR integrity resource invalidates its original Authenticode signature. Unmodified native binaries retain their vendor signatures; a locally altered long-path helper does not. The separate copy does not require the original elevated package identity.
 
 ## Reporting a Security Vulnerability
 
