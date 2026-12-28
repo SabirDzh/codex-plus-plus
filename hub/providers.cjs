@@ -180,6 +180,7 @@ function view() {
   return {
     version: 1,
     connections: d.connections.map(publicConnection),
+    conversationSending: { available: false, reason: EXTERNAL_CONVERSATIONS_DISABLED },
     preferred: d.preferred ?? {},
     presets: presets(),
     registry: {
@@ -276,79 +277,24 @@ function select(providerId, id) {
 function slug(c, m) {
   return "cxp/" + c.providerId + "/" + encodeURIComponent(m.id);
 }
+const EXTERNAL_CONVERSATIONS_DISABLED =
+  "External provider conversations are disabled in this safety revision because consent to the current recipient cannot be verified. Existing settings and history are retained.";
+
+// The existing caller contract treats both new chats and forks as unbound
+// requests. A persisted route is also insufficient to establish the original
+// recipient. Neither is proof of consent to disclose an existing conversation.
+// Do not invent a migration, rebind old history, or choose another connection.
+function denyExternalConversation() {
+  throw Error(EXTERNAL_CONVERSATIONS_DISABLED);
+}
 function catalog() {
-  const rows = new Map();
-  for (const c of read().connections) {
-    if (!c.enabled || !["ready", "offline"].includes(c.status)) continue;
-    for (const m of c.models) {
-      if (!m.enabled || m.supported === false) continue;
-      const id = slug(c, m);
-      const existing = rows.get(id);
-      if (existing) {
-        existing.connectionIds.push(c.id);
-        continue;
-      }
-      rows.set(id, {
-        id,
-        model: id,
-        displayName: `${m.label} · ${PRESETS[c.providerId]?.name ?? c.providerId}`,
-        description: `${PRESETS[c.providerId]?.name ?? c.providerId} / ${m.id}`,
-        hidden: false,
-        isDefault: false,
-        defaultReasoningEffort: m.defaultEffort ?? "medium",
-        supportedReasoningEfforts: m.efforts.map((reasoningEffort) => ({
-          reasoningEffort,
-          description: "",
-        })),
-        inputModalities: m.images ? ["text", "image"] : ["text"],
-        supportsPersonality: false,
-        connectionIds: [c.id],
-        contextWindow: m.contextWindow,
-      });
-    }
-  }
-  return [...rows.values()];
+  return [];
 }
-function choose(modelId, threadId) {
-  const d = read();
-  const pinned = threadId ? d.routes?.[threadId] : null;
-  const candidates = d.connections.filter(
-    (c) =>
-      c.enabled &&
-      c.status === "ready" &&
-      (!c.cooldownUntil || c.cooldownUntil < Date.now()) &&
-      c.models.some(
-        (m) => m.enabled && m.supported !== false && slug(c, m) === modelId,
-      ),
-  );
-  let c = pinned ? candidates.find((c) => c.id === pinned.connectionId) : null;
-  if (pinned && !c)
-    throw Error(
-      "This chat connection is disabled or unavailable. Check provider settings.",
-    );
-  if (!c) {
-    const p = candidates[0]?.providerId;
-    const preferred = d.preferred?.[p];
-    if (preferred) {
-      c = candidates.find((c) => c.id === preferred);
-      if (!c) throw Error("The selected connection is unavailable for this model.");
-    } else
-      c = candidates.sort(
-        (a, b) => (a.lastUsedAt ?? 0) - (b.lastUsedAt ?? 0),
-      )[0];
-  }
-  if (!c) throw Error("No enabled and verified connection is available for this model.");
-  return {
-    connection: c,
-    model: c.models.find(
-      (m) => m.enabled && m.supported !== false && slug(c, m) === modelId,
-    ),
-  };
+function choose() {
+  denyExternalConversation();
 }
-function bind(threadId, connectionId, modelId) {
-  const d = read();
-  (d.routes ??= {})[threadId] = { connectionId, modelId };
-  write(d);
+function bind() {
+  denyExternalConversation();
 }
 module.exports = {
   model,
@@ -364,6 +310,7 @@ module.exports = {
   catalog,
   choose,
   bind,
+  denyExternalConversation,
   secret,
   slug,
   endpoint,

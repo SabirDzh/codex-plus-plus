@@ -19,21 +19,25 @@
       </div>
       <button id="refresh-registry">Update catalog</button>
     </header>
-    <nav>
-      <button id="connections-tab" aria-selected="true">Connections</button
-      ><button id="usage-tab" aria-selected="false">Accounts and usage</button
-      ><span id="catalog-info"></span>
+    <nav aria-label="Provider settings views">
+      <div class="tabs" role="tablist" aria-label="Provider settings views">
+        <button type="button" id="connections-tab" role="tab" aria-controls="connections" aria-selected="true" tabindex="0">Connections</button>
+        <button type="button" id="usage-tab" role="tab" aria-controls="usage" aria-selected="false" tabindex="-1">Accounts and usage</button>
+      </div>
+      <span id="catalog-info"></span>
     </nav>
     <div id="status" role="status" aria-live="polite"></div>
+    <p id="conversation-status" class="muted">External conversation sending is disabled in this safety revision.</p>
+    <button type="button" id="retry-view" hidden>Refresh local configuration</button>
     <main>
-      <section id="connections">
+      <section id="connections" role="tabpanel" aria-labelledby="connections-tab">
         <div class="section-title">
           <h2>Connected providers</h2>
           <button id="add">+ Connect provider</button>
         </div>
         <div id="cards"></div>
       </section>
-      <section id="usage" hidden>
+      <section id="usage" role="tabpanel" aria-labelledby="usage-tab" hidden>
         <div class="section-title">
           <h2>Accounts and usage</h2>
           <button id="refresh-usage">Refresh</button>
@@ -46,7 +50,7 @@
       <section id="editor" hidden>
         <div class="section-title">
           <h2 id="edit-title">Connect provider</h2>
-          <button id="cancel">Close</button>
+          <button type="button" id="cancel">Close editor</button>
         </div>
         <form id="form">
           <div class="grid">
@@ -67,6 +71,7 @@
               spellcheck="false"
           /></label>
           <p id="provider-note" class="muted"></p>
+          <p class="muted">External providers can receive conversation context and tool results. Local execution does not mean local model processing. Review the destination before saving or sending any data.</p>
           <label
             >API key<input
               id="api-key"
@@ -89,7 +94,7 @@
             <button type="button" id="add-model">+ Add model</button>
           </div>
           <p class="muted">
-            Selected models appear in the Codex++ model menu. Model access depends on your provider account. Restart Codex++ for new models.
+            Stored model definitions are settings only. External conversation sending is disabled in this safety revision.
           </p>
           <div id="models"></div>
         </form>

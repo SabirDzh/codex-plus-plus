@@ -45,7 +45,7 @@
     min-width: 0; padding: 10px; border-radius: 10px;
     border: 1px solid var(--color-border-subtle, #3a3b3d);
     background: var(--color-surface-secondary, #232426);
-    cursor: pointer; display: flex; flex-direction: column; gap: 7px;
+    display: flex; flex-direction: column; gap: 7px;
     text-align: left; box-sizing: border-box;
     transition: background-color .12s ease, border-color .12s ease;
   }
@@ -56,14 +56,15 @@
     display: flex; align-items: center; justify-content: center;
     font-size: 9px; line-height: 1; font-weight: 500;
   }
-  .cxp-acct-main { flex: 1; min-width: 0; }
+  .cxp-acct-main { flex: 1; min-width: 0; cursor: pointer; }
+  .cxp-acct-main:focus-visible, .cxp-acct-logout:focus-visible { outline: 2px solid currentColor; outline-offset: 2px; }
   .cxp-acct-name-row { display: flex; align-items: center; min-width: 0; gap: 4px; }
   .cxp-acct-name { font-size: 13px; font-weight: 500; line-height: 1.25; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .cxp-acct-plan { flex: none; font-size: 11px; color: var(--color-text-secondary, #aaa); white-space: nowrap; }
   .cxp-acct-email { display: block; margin-top: 1px; font-size: 10px; line-height: 1.3; color: var(--color-text-secondary, #a0a0a4); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .cxp-acct-badge { flex: none; font-size: 9px; line-height: 14px; padding: 0 4px; border-radius: 4px; border: 1px solid var(--color-border-subtle, #3a3b3d); color: var(--color-text-secondary, #aaa); }
   .cxp-acct-actions { display: flex; align-items: center; gap: 5px; flex: none; color: var(--color-text-secondary, #aaa); }
-  .cxp-acct-logout { width: 17px; height: 17px; display: flex; align-items: center; justify-content: center; border-radius: 4px; cursor: pointer; opacity: .55; }
+  .cxp-acct-logout { width: 24px; height: 24px; padding: 0; background: none; border: none; color: inherit; display: flex; align-items: center; justify-content: center; border-radius: 4px; cursor: pointer; opacity: .75; }
   .cxp-acct-logout:hover { opacity: 1; background: rgba(255,255,255,.08); }
   .cxp-acct-check { display: flex; align-items: center; color: var(--color-text-primary, #eee); }
   .cxp-acct-usage { display: flex; gap: 6px; min-width: 0; }
@@ -246,13 +247,16 @@
 
   function makeAccountCard(account, index, context) {
     const card = el('div', 'cxp-acct-card');
-    card.dataset.cxpAccountCard = account.id;
-    card.setAttribute('role', 'button');
-    card.tabIndex = 0;
+    card.setAttribute('role', 'group');
     card.setAttribute('aria-label', `Аккаунт ${account.label || account.email || account.id}`);
 
     const top = el('div', 'cxp-acct-top');
     const main = el('div', 'cxp-acct-main');
+    // Only the explicitly labelled account-name target may select; the rest is read-only.
+    main.dataset.cxpAccountCard = account.id;
+    main.setAttribute('role', 'button');
+    main.setAttribute('aria-label', 'Выбрать аккаунт');
+    main.tabIndex = 0;
     const nameRow = el('div', 'cxp-acct-name-row');
     const plan = planLabel(account.planType);
     const title = account.label || account.email || account.id;
@@ -265,8 +269,10 @@
     if (account.email) main.append(el('span', 'cxp-acct-email', account.email));
 
     const actions = el('div', 'cxp-acct-actions');
-    const logout = el('span', 'cxp-acct-logout');
+    const logout = el('button', 'cxp-acct-logout');
+    logout.type = 'button';
     logout.title = 'Log out';
+    logout.setAttribute('aria-label', 'Выйти из аккаунта');
     logout.dataset.cxpAccountLogout = account.id;
     logout.append(svgIcon('logout'));
     actions.append(logout);
@@ -299,15 +305,15 @@
     panel.addEventListener('pointerenter', cancelHide);
     panel.addEventListener('pointerleave', scheduleHide);
     panel.addEventListener('keydown', (event) => {
-      if (event.key !== 'Enter' && event.key !== ' ') return;
+      if (!event.isTrusted || event.repeat || (event.key !== 'Enter' && event.key !== ' ')) return;
       const target = event.target instanceof Element ? event.target : null;
       const logout = target?.closest('[data-cxp-account-logout]');
       const card = target?.closest('[data-cxp-account-card]');
-      if (!logout && !card) return;
+      // Native sign-out button activates through its trusted click on release.
+      if (logout || !card) return;
       event.preventDefault();
       event.stopPropagation();
-      if (logout) doLogout(logout.dataset.cxpAccountLogout);
-      else doSelect(card.dataset.cxpAccountCard);
+      doSelect(card.dataset.cxpAccountCard);
     });
     document.body.appendChild(panel);
     return panel;
@@ -454,16 +460,27 @@
     }
   }
 
+  let logoutPending = false;
   async function doLogout(accountId) {
+    if (!accountId || logoutPending) return;
+    if (typeof globalThis.__cxpSignOut !== 'function') {
+      showError('Выход недоступен в текущем контексте.');
+      return;
+    }
+    if (!confirm('Выйти из выбранного аккаунта?')) return;
+    logoutPending = true;
     try {
-      await globalThis.__cxpSignOut?.(accountId);
+      await globalThis.__cxpSignOut(accountId);
       await refreshPanel(true);
-    } catch (error) {
-      showError(String(error?.message || error));
+    } catch {
+      showError('Не удалось подтвердить выход. Проверьте состояние в настройках.');
+    } finally {
+      logoutPending = false;
     }
   }
 
-  function onPointerDownOutsidePanel(event) {
+  function onAccountClick(event) {
+    if (event.type !== 'click' || !event.isTrusted || event.button !== 0 || event.isPrimary === false) return;
     if (!isOpen || !panel || !panel.classList.contains('open')) return;
     const target = event.target instanceof Element ? event.target : null;
     if (!target || !panel.contains(target)) return;
@@ -477,7 +494,7 @@
     else doSelect(card.dataset.cxpAccountCard);
   }
 
-  document.addEventListener('pointerdown', onPointerDownOutsidePanel, true);
+  document.addEventListener('click', onAccountClick, true);
 
   function decorateMenu(menu) {
     const root = menu.firstElementChild || menu;

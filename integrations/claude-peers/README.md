@@ -1,5 +1,22 @@
 # claude-peers
 
+> **Source safety candidate status:** The historical installation/removal and
+> transport instructions below are retained for reference only. Automatic
+> registration and removal are disabled: `install.mjs` returns exit **78** without
+> resolving profile paths, reading configuration, copying files or deleting
+> existing integrations. Help is read-only and exits 0. Do not interpret this
+> refusal as a successful installation or removal. No live peer capability is
+> claimed.
+>
+> Verification for this revision uses only the synthetic preservation tests:
+>
+> ```sh
+> node --test --test-name-pattern='^(installer safety|installer CLI)' tools/test-claude-peers.mjs
+> ```
+>
+> The historical transport tests are outside this safety verification.
+> See [Windows source safety candidate](../../docs/windows-safety-candidate.md).
+
 A dependency-free Node.js MCP stdio server that exposes local Claude Code
 sessions as Codex tools. It communicates directly with Claude's peer sockets.
 

@@ -1,7 +1,10 @@
 const $ = (id) => document.getElementById(id);
-let view,
+let view = null,
   editing = null,
-  models = [];
+  models = [],
+  busy = false,
+  dirty = false;
+const locked = new Map();
 const el = (tag, text, className) => {
   const e = document.createElement(tag);
   if (text !== undefined) e.textContent = text;
@@ -14,31 +17,96 @@ function status(text, error = false) {
 }
 async function call(method, ...args) {
   const r = await window.providers.call(method, ...args);
-  if (!r?.ok) throw Error(r?.error ?? "Operation failed.");
+  if (!r?.ok) throw Error("Operation failed.");
   return r.data;
 }
+function lockControls() {
+  if (!busy) return;
+  for (const control of document.querySelectorAll("button,input,select,textarea")) {
+    if (!locked.has(control)) locked.set(control, control.disabled);
+    control.disabled = true;
+  }
+}
+function syncAvailability() {
+  if (busy) return;
+  for (const id of ["add", "refresh-registry", "refresh-usage", "usage-tab"]) {
+    $(id).disabled = !view;
+  }
+  $("retry-view").hidden = Boolean(view);
+  for (const id of ["connections", "usage", "editor"]) $(id).setAttribute("aria-busy", "false");
+}
+function discardEditor() {
+  $("api-key").value = "";
+  $("api-key").placeholder = "";
+  $("endpoint").value = "";
+  $("label").value = "";
+  $("provider").value = "";
+  $("provider-note").textContent = "";
+  $("enabled").checked = false;
+  $("editor").hidden = true;
+  $("models").replaceChildren();
+  editing = null;
+  models = [];
+  dirty = false;
+}
+function mayDiscard() {
+  return $("editor").hidden || (!dirty && !$("api-key").value) ||
+    confirm("Discard unsaved provider settings?");
+}
+function invalidateView() {
+  view = null;
+  discardEditor();
+  $("catalog-info").textContent = "Status unknown";
+  $("conversation-status").textContent = "External conversation sending is disabled. Local configuration status is unknown.";
+  $("cards").replaceChildren(el("p", "Stored configuration is unavailable. Refresh local state before making changes.", "danger"));
+  $("usage-cards").replaceChildren();
+}
+function acceptView(next) {
+  if (!next || !Array.isArray(next.connections) || !next.presets ||
+      !next.preferred || typeof next.registry?.revision !== "string")
+    throw Error("Invalid local configuration response.");
+  view = next;
+}
 async function run(fn) {
-  for (const b of document.querySelectorAll("button")) b.disabled = true;
+  if (busy) return false;
+  busy = true;
+  lockControls();
+  for (const id of ["connections", "usage", "editor"]) $(id).setAttribute("aria-busy", "true");
   try {
     await fn();
-  } catch (e) {
-    status(e.message, true);
+    return true;
+  } catch {
+    // A failed acknowledgement is not proof that a requested change was rolled back.
+    invalidateView();
+    status("Operation failed or its result is unknown. Unsaved editor fields were cleared; refresh local state before retrying.", true);
+    return false;
   } finally {
-    for (const b of document.querySelectorAll("button")) b.disabled = false;
+    for (const [control, disabled] of locked) control.disabled = disabled;
+    locked.clear();
+    busy = false;
+    syncAvailability();
   }
 }
 function button(label, fn) {
   const b = el("button", label);
   b.type = "button";
-  b.onclick = () => run(fn);
+  b.onclick = () => !view || busy ? false : run(fn);
   return b;
+}
+async function loadView() {
+  acceptView(await call("view"));
+  render();
+  status("Local configuration loaded. Connection status describes saved checks, not current availability.");
 }
 function providerName(id) {
   return view.presets[id]?.name ?? id;
 }
 function render() {
+  if (!view) return;
   $("catalog-info").textContent =
     `${Object.keys(view.presets).length} providers · ${view.registry.revision.slice(0, 8)}`;
+  $("conversation-status").textContent =
+    "External conversation sending is disabled in this safety revision. Saving or checking a provider only manages settings; it does not authorize sending conversation history.";
   const root = $("cards");
   root.replaceChildren();
   if (!view.connections.length)
@@ -61,7 +129,7 @@ function render() {
         !c.enabled
           ? "Disabled"
           : c.status === "ready"
-            ? "Connected"
+            ? "Last check passed"
             : c.status === "offline"
               ? "Unavailable"
               : "Not tested",
@@ -75,44 +143,28 @@ function render() {
         `${c.models.filter((m) => m.enabled).length} models enabled · ${c.hasKey ? "Key saved" : "Local connection"}`,
       ),
     );
-    if (c.lastError) card.append(el("p", c.lastError, "danger"));
+    if (c.lastError && c.status !== "ready")
+      card.append(el("p", "Last check reported an error.", "danger"));
     const actions = el("div", undefined, "actions");
     actions.append(
       button("Edit", () => edit(c)),
-      button("Refresh models", async () => {
-        view = await call("discover", c.id);
-        render();
-        status(
-          "Model list refreshed. New models are hidden by default.",
-        );
-      }),
-    );
-    const preferred = view.preferred[c.providerId];
-    actions.append(
-      button(
-        preferred === c.id ? "Default connection ✓" : "Use this connection",
-        async () => {
-          view = await call("select", c.providerId, c.id);
-          render();
-          status("Connection selected for new chats.");
-        },
-      ),
-      button("Automatic selection", async () => {
-        view = await call("select", c.providerId, null);
-        render();
-        status("An available connection will be selected automatically for new chats.");
+      button("Refresh models", () => {
+        if (!mayDiscard()) return;
+        discardEditor();
+        return verifyConnection(c.id);
       }),
     );
     actions.append(
       button("Delete connection", async () => {
         if (
-          !confirm(
+          !mayDiscard() || !confirm(
             c.label +
               ": delete this connection? Its existing chats cannot continue until it is reconnected.",
           )
         )
           return;
-        view = await call("remove", c.id);
+        discardEditor();
+        acceptView(await call("remove", c.id));
         render();
         status("Connection deleted.");
       }),
@@ -120,6 +172,7 @@ function render() {
     card.append(actions);
     root.append(card);
   }
+  lockControls();
 }
 function modelRows() {
   const root = $("models");
@@ -161,8 +214,16 @@ function modelRows() {
       grid.append(l);
       return i;
     }
-    field("Model ID (API)", m.id, (v) => (m.id = v));
-    field("Display name", m.label, (v) => (m.label = v));
+    field("Model ID (API)", m.id, (v) => {
+      m.id = v;
+      title.children[1].textContent = v + (m.supported === false ? " · Custom adapter required" : "");
+    });
+    field("Display name", m.label, (v) => {
+      m.label = v;
+      title.children[0].textContent = v;
+      enabled.setAttribute("aria-label", v + ": show model");
+      effort.setAttribute("aria-label", v + ": default effort");
+    });
     const protoLabel = el("label", "API protocol");
     const proto = el("select");
     for (const p of ["responses", "chat", "anthropic"])
@@ -179,7 +240,11 @@ function modelRows() {
       m.defaultEffort = m.efforts.includes(m.defaultEffort)
         ? m.defaultEffort
         : (m.efforts[0] ?? null);
-      modelRows();
+      effort.replaceChildren();
+      if (!m.efforts.length) effort.append(new Option("No effort options", ""));
+      else for (const e of m.efforts) effort.append(new Option(e, e));
+      effort.disabled = !m.efforts.length;
+      effort.value = m.defaultEffort ?? "";
     });
     field(
       "Context window",
@@ -190,9 +255,20 @@ function modelRows() {
     row.append(details);
     root.append(row);
   }
+  lockControls();
 }
 function presetChanged() {
-  const p = view.presets[$("provider").value];
+  // A draft key must not be carried from one destination to another.
+  $("api-key").value = "";
+  const p = view?.presets[$("provider").value];
+  if (!p || p.supported === false) {
+    $("endpoint").value = "";
+    $("label").value = "";
+    $("provider-note").textContent = "Choose an available provider explicitly.";
+    models = [];
+    modelRows();
+    return;
+  }
   $("endpoint").value = p.endpoint;
   $("label").value = p.name;
   $("provider-note").textContent =
@@ -204,10 +280,15 @@ function presetChanged() {
   modelRows();
 }
 function edit(c = null) {
+  if (!view || !mayDiscard()) return;
+  discardEditor();
   editing = c?.id ?? null;
   $("editor").hidden = false;
   $("edit-title").textContent = c ? "Edit connection" : "Connect provider";
   $("provider").replaceChildren();
+  const placeholder = new Option("Choose a provider", "");
+  placeholder.disabled = true;
+  $("provider").append(placeholder);
   for (const [id, p] of Object.entries(view.presets).sort((a, b) =>
     a[1].name.localeCompare(b[1].name),
   )) {
@@ -218,7 +299,8 @@ function edit(c = null) {
     o.disabled = p.supported === false;
     $("provider").append(o);
   }
-  $("provider").value = c?.providerId ?? "opencode-go";
+  const selected = c?.providerId ?? "opencode-go";
+  $("provider").value = view.presets[selected]?.supported !== false && view.presets[selected] ? selected : "";
   presetChanged();
   if (c) {
     $("label").value = c.label;
@@ -231,9 +313,55 @@ function edit(c = null) {
     ? "Leave blank to keep the saved key"
     : "Key is encrypted on this computer";
   $("enabled").checked = c?.enabled ?? true;
-  $("editor").scrollIntoView({ behavior: "smooth" });
+  $("editor").scrollIntoView({ block: "nearest" });
+  lockControls();
 }
-async function save(discover = false) {
+function applyStoredConnection(c) {
+  if (!c || !view?.presets[c.providerId]) {
+    discardEditor();
+    return false;
+  }
+  editing = c.id;
+  $("provider").value = c.providerId;
+  $("label").value = c.label;
+  $("endpoint").value = c.endpoint;
+  $("enabled").checked = c.enabled;
+  $("api-key").value = "";
+  $("api-key").placeholder = c.hasKey ? "Leave blank to keep the saved key" : "Key is encrypted on this computer";
+  models = structuredClone(c.models);
+  dirty = false;
+  modelRows();
+  return true;
+}
+async function verifyConnection(id, saved = false) {
+  try {
+    acceptView(await call("discover", id));
+    const c = view.connections.find(entry => entry.id === id);
+    if (editing === id && !$("editor").hidden) applyStoredConnection(c);
+    render();
+    if (c?.enabled && c.status === "ready")
+      status(saved ? "Saved. Last verification passed; future availability is not guaranteed." :
+        "Last verification passed; future availability is not guaranteed.");
+    else status((saved ? "Saved. " : "") + "Verification did not confirm a ready connection.", true);
+  } catch {
+    // Discovery can change stored status before returning an error. Re-read only
+    // local state; do not repeat the remote verification or claim save failed.
+    try {
+      acceptView(await call("view"));
+      const c = view.connections.find(entry => entry.id === id);
+      if (editing === id && !$("editor").hidden) applyStoredConnection(c);
+      render();
+      status((saved ? "Saved. " : "") + "Verification failed. Local configuration reread; current availability is unconfirmed.", true);
+    } catch {
+      invalidateView();
+      status((saved ? "Saved. " : "") + "Verification failed and local status is unknown. Refresh local state.", true);
+    }
+  }
+}
+function submitForm(discover = false) {
+  if (busy || !view || $("editor").hidden) return false;
+  // Native validity must be checked before fields are disabled by run().
+  if (!$("form").reportValidity()) return false;
   const input = {
     id: editing,
     providerId: $("provider").value,
@@ -241,22 +369,43 @@ async function save(discover = false) {
     endpoint: $("endpoint").value,
     apiKey: $("api-key").value,
     enabled: $("enabled").checked,
-    models,
+    models: structuredClone(models),
   };
-  view = await call("save", input);
-  editing = editing ?? view.connections.at(-1).id;
-  $("api-key").value = "";
-  if (discover) view = await call("discover", editing);
-  models = structuredClone(
-    view.connections.find((c) => c.id === editing).models,
-  );
-  modelRows();
+  return run(() => save(input, discover));
+}
+async function save(input, discover) {
+  const previousIds = new Set(view.connections.map(c => c.id));
+  let result;
+  try {
+    result = await call("save", input);
+  } finally {
+    $("api-key").value = "";
+    input.apiKey = "";
+  }
+  dirty = false;
+  try {
+    acceptView(result);
+  } catch {
+    invalidateView();
+    status("Saved. Local status is unknown; refresh local state before further changes.", true);
+    return;
+  }
+  const matches = input.id
+    ? view.connections.filter(c => c.id === input.id)
+    : view.connections.filter(c => !previousIds.has(c.id));
+  // Do not infer ownership of a concurrent new connection from list order.
+  const c = matches.length === 1 ? matches[0] : null;
+  if (!c || c.providerId !== input.providerId ||
+      c.endpoint !== input.endpoint.trim().replace(/\/$/, "") ||
+      c.label !== input.label.trim() || !applyStoredConnection(c)) {
+    discardEditor();
+    render();
+    status("Saved. Could not identify the exact connection safely; review local configuration before verifying.", true);
+    return;
+  }
   render();
-  status(
-    discover
-      ? "Connection verified. Select the models you want to use and save."
-      : "Saved. Restart Codex++ to update the model menu.",
-  );
+  status("Settings saved. External conversation sending remains disabled.");
+  if (discover) await verifyConnection(c.id, true);
 }
 function metric(root, label, value) {
   const item = el("div", undefined, "metric");
@@ -267,7 +416,8 @@ function metric(root, label, value) {
 async function usage() {
   status("Refreshing usage…");
   const data = await call("usage");
-  view = data.providers;
+  acceptView(data.providers);
+  render();
   const root = $("usage-cards");
   root.replaceChildren();
   for (const a of data.native) {
@@ -278,7 +428,7 @@ async function usage() {
         `${a.label ?? a.email ?? "ChatGPT account"} · ${a.planType ?? "ChatGPT"}`,
       ),
     );
-    if (a.usageError) card.append(el('p', a.usageError, 'danger'));
+    if (a.usageError) card.append(el("p", "Usage check reported an error.", "danger"));
     const metrics = el("div", undefined, "metrics");
     for (const [key, label] of [
       ["fiveHour", "5-hour remaining"],
@@ -326,34 +476,44 @@ async function usage() {
           : "Token counters track usage on this computer. The provider's remaining quota and monetary balance are unknown.",
       ),
     );
-    if (c.enabled)
-      card.append(
-        button(
-          view.preferred[c.providerId] === c.id
-            ? "Selected connection ✓"
-            : "Use this connection",
-          async () => {
-            view = await call("select", c.providerId, c.id);
-            await usage();
-          },
-        ),
-      );
     root.append(card);
   }
+  lockControls();
   status("Usage refreshed.");
 }
-$("add").onclick = () => edit();
+$("add").onclick = () => { if (!busy && view) edit(); };
 $("cancel").onclick = () => {
-  $("editor").hidden = true;
+  if (!busy && mayDiscard()) discardEditor();
 };
-$("provider").onchange = presetChanged;
+$("form").addEventListener("input", () => { if (!busy && !$("editor").hidden) dirty = true; });
+$("form").addEventListener("change", () => { if (!busy && !$("editor").hidden) dirty = true; });
+$("provider").onchange = () => {
+  if (!busy && view) {
+    const hadKey = Boolean($("api-key").value);
+    presetChanged();
+    dirty = true;
+    if (hadKey) status("Destination changed. Unsaved key cleared; enter a key for the selected provider.", true);
+  }
+};
+$("endpoint").addEventListener("input", () => {
+  if (!busy && $("api-key").value) {
+    $("api-key").value = "";
+    status("Endpoint changed. Unsaved key cleared; enter a key for this destination.", true);
+  }
+});
 $("form").onsubmit = (e) => {
   e.preventDefault();
-  run(() => save());
+  return submitForm();
 };
-$("discover").onclick = () => run(() => save(true));
+$("discover").onclick = () => submitForm(true);
 $("add-model").onclick = () => {
+  if (busy || !view || $("editor").hidden || !view.presets[$("provider").value]) return;
   const id = "model-" + (models.length + 1);
+  if (models.some(m => m.id === id)) {
+    status("The generated model ID conflicts with an existing entry. Review the draft before adding.", true);
+    return;
+  }
+  dirty = true;
   models.push({
     id,
     label: id,
@@ -367,32 +527,75 @@ $("add-model").onclick = () => {
   });
   modelRows();
 };
-$("refresh-registry").onclick = () =>
-  run(async () => {
+$("refresh-registry").onclick = () => {
+  if (busy || !view || !mayDiscard()) return false;
+  discardEditor();
+  return run(async () => {
     status("Downloading the provider and model catalog…");
-    view = await call("refresh-registry");
+    acceptView(await call("refresh-registry"));
     render();
-    status(
-      "Catalog is up to date. Keys and connection selections are preserved. Use Refresh models to add new models to a connection.",
-    );
+    status("Catalog refreshed. Review any changes before sending data to a provider.");
   });
-$("refresh-usage").onclick = () => run(usage);
-$("usage-tab").onclick = () =>
-  run(async () => {
+};
+$("refresh-usage").onclick = () => !view || busy ? false : run(usage);
+const tabs = ["connections-tab", "usage-tab"];
+function selectTab(id) {
+  for (const tabId of tabs) {
+    $(tabId).setAttribute("aria-selected", String(tabId === id));
+    $(tabId).tabIndex = tabId === id ? 0 : -1;
+  }
+}
+for (const id of tabs) {
+  $(id).addEventListener("keydown", event => {
+    if (busy || $("usage-tab").disabled ||
+        !["ArrowLeft", "ArrowRight", "Home", "End"].includes(event.key)) return;
+    const next = event.key === "Home" ? tabs[0] : event.key === "End" ? tabs[1] : tabs.find(x => x !== id);
+    event.preventDefault();
+    for (const other of tabs) $(other).tabIndex = other === next ? 0 : -1;
+    $(next).focus();
+  });
+}
+$("usage-tab").onclick = () => {
+  if (busy || !view || !mayDiscard()) return false;
+  discardEditor();
+  return run(async () => {
     $("connections").hidden = true;
-    $("editor").hidden = true;
     $("usage").hidden = false;
-    $("usage-tab").setAttribute("aria-selected", "true");
-    $("connections-tab").setAttribute("aria-selected", "false");
+    selectTab("usage-tab");
     await usage();
   });
+};
 $("connections-tab").onclick = () => {
+  if (busy) return false;
   $("connections").hidden = false;
   $("usage").hidden = true;
-  $("usage-tab").setAttribute("aria-selected", "false");
-  $("connections-tab").setAttribute("aria-selected", "true");
+  selectTab("connections-tab");
+  if (view) render();
 };
-run(async () => {
-  view = await call("view");
-  render();
-});
+$("retry-view").onclick = () => {
+  if (busy) return false;
+  $("connections").hidden = false;
+  $("usage").hidden = true;
+  selectTab("connections-tab");
+  return run(loadView);
+};
+// In the injected dialog, Escape otherwise closes even when its button is disabled.
+const finish = $("finish");
+const dialog = finish?.getRootNode()?.host?.closest("dialog");
+if (finish && dialog) {
+  const close = finish.onclick;
+  finish.onclick = event => {
+    if (busy || !mayDiscard()) {
+      event?.preventDefault();
+      return;
+    }
+    discardEditor();
+    close?.call(finish, event);
+  };
+  dialog.addEventListener("cancel", event => {
+    if (busy || !mayDiscard()) event.preventDefault();
+    else discardEditor();
+  });
+  dialog.addEventListener("close", discardEditor, { once: true });
+}
+run(loadView);

@@ -19,7 +19,7 @@ body {
   padding: 0;
 }
 header {
-  height: 78px;
+  min-height: 78px;
   padding: 18px 24px;
   display: flex;
   justify-content: space-between;
@@ -80,6 +80,11 @@ nav {
   padding: 0 24px;
   height: 47px;
   border-bottom: 1px solid var(--line);
+}
+nav .tabs {
+  display: flex;
+  flex-wrap: wrap;
+  min-width: 0;
 }
 nav button {
   border: 0;
@@ -236,7 +241,7 @@ select {
   font-size: 12px;
   color: #e0e5ec;
   background: #17191c;
-  border: 1px solid #383c42;
+  border: 1px solid #747b85;
   border-radius: 4px;
   padding: 7px 8px;
   min-width: 0;
@@ -338,7 +343,7 @@ input[type="checkbox"] {
 }
 #usage-cards {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
   gap: 10px;
   margin-top: 14px;
 }
@@ -411,8 +416,29 @@ input[type="checkbox"] {
   }
   #catalog-info {
     font-size: 10px;
+    margin-left: 0;
+    overflow-wrap: anywhere;
+  }
+  header, nav {
+    height: auto;
+    flex-wrap: wrap;
+    gap: 8px;
   }
   header p {
     font-size: 11px;
   }
+}
+#retry-view { margin: 9px 24px 0; }
+#conversation-status { margin: 9px 24px 0; overflow-wrap: anywhere; }
+.card p, #status, #provider-note { overflow-wrap: anywhere; }
+@media (max-width: 450px) {
+  header > div, .grid { grid-template-columns: minmax(0, 1fr); }
+  header small { grid-row: auto; }
+  nav button, .card .actions button { white-space: normal; height: auto; }
+  nav button { min-height: 40px; }
+  .section-title, .card-head { flex-wrap: wrap; }
+  .metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { scroll-behavior: auto !important; transition: none !important; }
 }

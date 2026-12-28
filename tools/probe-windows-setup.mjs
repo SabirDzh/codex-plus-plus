@@ -1,17 +1,5 @@
-// Read-only diagnostic: never reads auth or .sandbox-secrets.
-import { DatabaseSync } from 'node:sqlite';
+// Read-only, aggregate-only sandbox diagnostics. Does not output log bodies,
+// raw targets, paths or timestamps, and does not read authorization files.
+import { runDiagnosticCli } from './live-log-errors.mjs';
 
-const db = new DatabaseSync(process.argv[2], { readOnly: true });
-try {
-  const rows = db.prepare(`SELECT ts, level, target, substr(feedback_log_body,1,2000) AS message
-    FROM logs WHERE target LIKE '%sandbox%' OR
-      (feedback_log_body LIKE '%sandbox%setup%' AND level IN ('ERROR','WARN'))
-    ORDER BY id DESC LIMIT 30`).all();
-  for (const row of rows) {
-    row.message = row.message?.replace(/(?:sk-|Bearer\s+)[A-Za-z0-9_.-]+/g, '[redacted]')
-      .replace(/(password|token|cookie|secret)["\s:=]+[^\s,}]+/gi, '$1=[redacted]');
-    console.log(JSON.stringify(row));
-  }
-} finally {
-  db.close();
-}
+process.exitCode = runDiagnosticCli(process.argv.slice(2), 'sandbox');
