@@ -221,3 +221,106 @@ test('diagnostics read the fixture without changing the database', t => {
   assert.equal(cli('probe-windows-setup.mjs', file).status, 0);
   assert.deepEqual(fs.readFileSync(file), before);
 });
+
+test('ambiguous path components and device-like names are refused before any filesystem lookup', t => {
+  const root = fixture(t);
+  const sep = path.sep;
+  const cases = [
+    root + sep + '.' + sep + codexName,
+    root + sep + 'ignored' + sep + '..' + sep + codexName,
+    root + sep + sep + codexName,
+    root + sep + codexName + sep,
+    root + sep + 'control\u0001name' + sep + codexName,
+  ];
+  if (process.platform === 'win32') {
+    for (const part of ['trailing.', 'trailing ', 'NUL.sqlite', 'COM\u00b9', 'CONIN$', 'stream:alias', 'wild?card', 'wild*card']) {
+      cases.push(root + sep + part + sep + codexName);
+    }
+  }
+  // No malformed device/stream/path is passed to the operating system, even
+  // when testing a regression in the lexical preflight.
+  const original = fs.lstatSync;
+  const originalRealPath = fs.realpathSync;
+  let attempted = 0;
+  try {
+    fs.lstatSync = fs.realpathSync = () => { attempted++; throw Error('fixture lookup guard'); };
+    for (const candidate of cases) assert.throws(() => resolveInstalledCodexBinary(candidate), /explicit absolute path/);
+  } finally {
+    fs.lstatSync = original;
+    fs.realpathSync = originalRealPath;
+  }
+  assert.equal(attempted, 0, 'unsafe lexical paths must fail before lookup');
+});
+
+test('hardlinked files cannot masquerade as independently selected files', t => {
+  const root = fixture(t);
+  const other = path.join(root, 'fixture-original');
+  const disguised = path.join(root, 'app.asar');
+  fs.writeFileSync(other, marker);
+  try { fs.linkSync(other, disguised); }
+  catch (error) {
+    if (['EPERM', 'ENOSYS', 'EACCES', 'ENOTSUP'].includes(error.code)) { t.skip('hardlinks unavailable in fixture filesystem'); return; }
+    throw error;
+  }
+  assert.throws(() => resolveInstalledAsar(disguised), /regular file/);
+  assert.equal(fs.readFileSync(other, 'utf8'), marker);
+});
+
+test('importing the setup probe never invokes its CLI', () => {
+  const moduleURL = pathToFileURL(path.join(toolsDir, 'probe-windows-setup.mjs')).href;
+  const result = spawnSync(process.execPath, ['--input-type=module', '--eval', 'await import(' + JSON.stringify(moduleURL) + ')'], {
+    encoding: 'utf8', windowsHide: true, timeout: 10000, env: childEnvironment(),
+  });
+  assert.equal(result.status, 0, result.stderr);
+  assert.equal(result.stdout, '');
+  assert.equal(result.stderr, '');
+});
+
+test('rollback-mode database with any SQLite journal sidecar is refused without modifying fixtures', t => {
+  for (const suffix of ['-journal', '-wal', '-shm']) {
+    const file = logs(t);
+    const sidecar = file + suffix;
+    fs.writeFileSync(sidecar, marker);
+    const before = fs.readFileSync(file);
+    const result = cli('live-log-errors.mjs', file);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, '');
+    assert.deepEqual(JSON.parse(result.stderr), { error: 'DATABASE_NOT_SNAPSHOT' });
+    assert.deepEqual(fs.readFileSync(file), before);
+    assert.equal(fs.readFileSync(sidecar, 'utf8'), marker);
+  }
+});
+
+test('a database in WAL mode is refused even after checkpoint and sidecar cleanup', t => {
+  const file = logs(t);
+  const db = new DatabaseSync(file);
+  try { db.exec('PRAGMA journal_mode=WAL;'); }
+  finally { db.close(); }
+  const before = fs.readFileSync(file);
+  assert.equal(before[18], 2);
+  assert.equal(before[19], 2);
+  for (const suffix of ['-wal', '-shm', '-journal']) assert.equal(fs.existsSync(file + suffix), false);
+  const result = cli('live-log-errors.mjs', file);
+  assert.notEqual(result.status, 0);
+  assert.equal(result.stdout, '');
+  assert.deepEqual(JSON.parse(result.stderr), { error: 'DATABASE_NOT_SNAPSHOT' });
+  assert.deepEqual(fs.readFileSync(file), before);
+  for (const suffix of ['-wal', '-shm', '-journal']) assert.equal(fs.existsSync(file + suffix), false);
+});
+
+test('active synthetic WAL database is refused before touching the live journal files', t => {
+  const root = fixture(t);
+  const file = path.join(root, 'active.sqlite');
+  const db = new DatabaseSync(file);
+  try {
+    db.exec('PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE logs(level TEXT, target TEXT); INSERT INTO logs VALUES(\'ERROR\', \'sandbox\');');
+    const suffixes = ['', '-wal', '-shm'];
+    for (const suffix of suffixes) assert.equal(fs.existsSync(file + suffix), true);
+    const before = suffixes.map(suffix => fs.readFileSync(file + suffix));
+    const result = cli('probe-windows-setup.mjs', file);
+    assert.notEqual(result.status, 0);
+    assert.equal(result.stdout, '');
+    assert.deepEqual(JSON.parse(result.stderr), { error: 'DATABASE_NOT_SNAPSHOT' });
+    for (let i = 0; i < suffixes.length; i++) assert.deepEqual(fs.readFileSync(file + suffixes[i]), before[i]);
+  } finally { db.close(); }
+});

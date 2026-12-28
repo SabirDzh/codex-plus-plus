@@ -81,7 +81,7 @@ function makeView(connections=[]) {
 const tick = () => new Promise(r=>setImmediate(r));
 async function settle(){ await tick(); await tick(); }
 function deferred(){ let resolve; const promise=new Promise(r=>resolve=r);return {promise,resolve}; }
-function mount(handle) {
+function mount(handle, confirmDiscard=()=>true) {
   const tags = {
     status:'div', 'catalog-info':'span', 'conversation-status':'p', cards:'div', models:'div',
     provider:'select', endpoint:'input', label:'input', 'provider-note':'p',
@@ -116,7 +116,7 @@ function mount(handle) {
     }}},
     Option:FakeOption,
     structuredClone,
-    confirm:()=>true,
+    confirm:confirmDiscard,
   };
   vm.runInNewContext(src,context);
   return {nodes, dialog, calls, closed:()=>closed};
@@ -284,4 +284,137 @@ test('external conversation controls stay absent even for a previously successfu
   await ui.nodes['usage-tab'].onclick(); await settle();
   assert.doesNotMatch(text(ui.nodes['usage-cards']),/Use this connection|Automatic selection/);
   assert.deepEqual(ui.calls,['view','usage']);
+});
+
+test('provider UI parses in its actual source-only injection wrapper',()=>{
+  const wrapper = readFileSync(new URL('../patch/owl-renderer.mjs', import.meta.url), 'utf8');
+  const begin=wrapper.indexOf('function providerDialog()');
+  const end=wrapper.indexOf('export function settings',begin);
+  assert.ok(begin>=0 && end>begin);
+  const generator=wrapper.slice(begin,end).replace('import.meta.url',JSON.stringify(import.meta.url));
+  const assets=Object.fromEntries(['providers.html','providers.css','providers-ui.js'].map(name=>[
+    name,readFileSync(new URL('../hub/'+name,import.meta.url),'utf8'),
+  ]));
+  const context={URL,fs:{readFileSync(url){
+    const name=url.pathname.split('/').pop();
+    assert.ok(Object.hasOwn(assets,name),'unexpected source asset');
+    return assets[name];
+  }}};
+  const injected=vm.runInNewContext(generator+'\nproviderDialog()',context);
+  assert.doesNotThrow(()=>new vm.Script(injected));
+});
+
+test('forced host close during save suppresses stale completion and follow-on verify',async()=>{
+  const pending=deferred();
+  const ui=mount(method=>{
+    if(method==='view')return makeView();
+    if(method==='save')return pending.promise;
+    if(method==='discover')return makeView([{...connection,status:'ready'}]);
+    throw Error('unexpected');
+  });
+  await settle(); ui.nodes.add.onclick(); ui.nodes['api-key'].value='synthetic-draft';
+  ui.nodes.discover.onclick(); await tick();
+  const oldStatus=ui.nodes.status.textContent;
+  ui.dialog.open=false;
+  // Native dialog.close() changes open immediately but dispatches close later.
+  pending.resolve(makeView([connection])); await settle();
+  ui.dialog.emit('close');
+  await settle();
+  assert.deepEqual(ui.calls,['view','save']);
+  assert.equal(ui.nodes.editor.hidden,true);
+  assert.equal(ui.nodes['api-key'].value,'');
+  assert.equal(ui.nodes.status.textContent,oldStatus);
+});
+
+test('forced host close during failed verification prevents local reread and stale status',async()=>{
+  const pending=deferred();
+  const ui=mount(method=>{
+    if(method==='view')return makeView([connection]);
+    if(method==='save')return makeView([connection]);
+    if(method==='discover')return pending.promise;
+    throw Error('unexpected');
+  });
+  await settle();
+  const refresh=all(ui.nodes.cards).find(n=>n.tagName==='BUTTON'&&n.textContent==='Refresh models');
+  refresh.onclick(); await tick();
+  ui.dialog.open=false; ui.dialog.emit('close');
+  const oldStatus=ui.nodes.status.textContent;
+  pending.resolve({ok:false,error:'synthetic failure'}); await settle();
+  assert.deepEqual(ui.calls,['view','discover']);
+  assert.equal(ui.nodes.editor.hidden,true);
+  assert.equal(ui.nodes.status.textContent,oldStatus);
+});
+
+test('delete acknowledgement with connection still present must not claim deletion',async()=>{
+  assert.match(src,/Sending external conversations remains disabled in this revision/);
+  assert.doesNotMatch(src,/cannot continue until it is reconnected/);
+  const ui=mount(method=>{
+    if(method==='view'||method==='remove')return makeView([connection]);
+    throw Error('unexpected');
+  });
+  await settle();
+  const remove=all(ui.nodes.cards).find(n=>n.tagName==='BUTTON'&&n.textContent==='Delete connection');
+  await remove.onclick(); await settle();
+  assert.deepEqual(ui.calls,['view','remove']);
+  assert.match(text(ui.nodes.cards),/Example connection/);
+  assert.match(ui.nodes.status.textContent,/not confirmed|could not confirm/i);
+  assert.doesNotMatch(ui.nodes.status.textContent,/^Connection deleted\./);
+});
+
+test('close during initial read never attaches stale response or retries',async()=>{
+  const pending=deferred();
+  const ui=mount(method=>{assert.equal(method,'view');return pending.promise;});
+  await tick(); ui.dialog.open=false; ui.dialog.emit('close');
+  pending.resolve(makeView([connection])); await settle();
+  assert.equal(ui.nodes.cards.children.length,0);
+  assert.doesNotMatch(ui.nodes.status.textContent,/loaded/i);
+  ui.nodes['retry-view'].onclick(); await settle();
+  assert.deepEqual(ui.calls,['view']);
+});
+
+test('tabs use manual keyboard activation, do not make requests on arrow focus',async()=>{
+  const ui=mount(method=>{ if(method==='view')return makeView();throw Error('unexpected'); });
+  await settle();
+  assert.equal(ui.nodes.connections.hidden,false);
+  assert.equal(ui.nodes.usage.hidden,true);
+  const arrow=ui.nodes['connections-tab'].emit('keydown',{key:'ArrowRight'});
+  assert.equal(arrow.defaultPrevented,true);
+  assert.equal(ui.nodes['usage-tab'].focused,true);
+  assert.equal(ui.nodes.usage.hidden,true);
+  const home=ui.nodes['usage-tab'].emit('keydown',{key:'Home'});
+  assert.equal(home.defaultPrevented,true);
+  assert.equal(ui.nodes['connections-tab'].focused,true);
+  assert.deepEqual(ui.calls,['view']);
+});
+
+test('account selection failure never displays raw backend error text',async()=>{
+  const match=/async function doSelect\(accountId\) \{[\s\S]*?\n  \}/.exec(accountSrc);
+  assert.ok(match,'account selection handler present');
+  const errors=[];
+  const context={__codexpp:{},__cxpActivate:async()=>{throw Error('synthetic-private-backend-detail')},
+    hidePanel:()=>assert.fail('closed despite failure'),closeMenu:()=>assert.fail('closed despite failure'),
+    showError:value=>errors.push(value)};
+  const handler=vm.runInNewContext(match[0]+';doSelect',context);
+  await handler('synthetic');
+  assert.equal(errors.length,1);
+  assert.doesNotMatch(errors[0],/synthetic-private-backend-detail/);
+});
+
+test('refused discard and cancel preserve unsaved draft and never make a request',async()=>{
+  const ui=mount(method=>{assert.equal(method,'view');return makeView([connection]);},()=>false);
+  await settle(); ui.nodes.add.onclick(); ui.nodes['api-key'].value='synthetic-draft';
+  ui.nodes.form.emit('input');
+  assert.equal(ui.dialog.emit('cancel').defaultPrevented,true);
+  ui.nodes.finish.onclick({preventDefault(){}});
+  ui.nodes.cancel.onclick();
+  await ui.nodes['usage-tab'].onclick();
+  await ui.nodes['refresh-registry'].onclick();
+  const remove=all(ui.nodes.cards).find(n=>n.tagName==='BUTTON'&&n.textContent==='Delete connection');
+  await remove.onclick(); await settle();
+  assert.deepEqual(ui.calls,['view']);
+  assert.equal(ui.closed(),false);
+  assert.equal(ui.nodes.editor.hidden,false);
+  assert.equal(ui.nodes['api-key'].value,'synthetic-draft');
+  assert.equal(ui.nodes.connections.hidden,false);
+  assert.equal(ui.nodes.usage.hidden,true);
 });

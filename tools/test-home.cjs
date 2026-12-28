@@ -177,25 +177,55 @@ test('first use with missing original home creates a clean profile', t => {
   assert.deepEqual(fs.readdirSync(f.destination), [marker]);
 });
 
-test('launcher profile args are strict and explicit args override the environment', t => {
+test('launcher requires one explicit, unambiguous profile and never silently falls back', t => {
   const f = fixture(t);
-  const argv = ['electron', '--user-data-dir=' + path.dirname(f.destination)];
-  assert.equal(dataDirectory(argv, { USER_DATA_DIR: path.join(f.root, 'wrong') }), path.dirname(f.destination));
-  assert.equal(dataDirectory(['electron', '--user-data-dir', f.root], {}), f.root);
+  const data = path.dirname(f.destination);
+  const argv = ['electron', '--user-data-dir=' + data];
+  assert.equal(dataDirectory(argv, {}), data);
+  assert.equal(dataDirectory(argv, { USER_DATA_DIR: data }), data);
+  assert.throws(() => dataDirectory(argv, { USER_DATA_DIR: path.join(f.root, 'wrong') }), /profile|user.data.dir/i);
   for (const args of [
     ['electron', '--user-data-dir='],
     ['electron', '--user-data-dir'],
+    ['electron', '--user-data-dir', f.root],
     ['electron', '--user-data-dir', '--other-flag'],
     ['electron', '--user-data-dir=relative'],
     ['electron', '--user-data-dir=' + f.root, '--user-data-dir=' + f.root],
-  ]) assert.throws(() => dataDirectory(args, {}), /user-data-dir/i);
-  assert.throws(() => dataDirectory(['electron'], { USER_DATA_DIR: 'relative' }), /user_data_dir/i);
+    ['electron', '--', '--user-data-dir=' + f.root],
+    ['electron', '--USER-DATA-DIR=' + f.root],
+    ['electron', '--user-data-dir=' + path.parse(f.root).root],
+  ]) assert.throws(() => dataDirectory(args, {}), /profile|user.data.dir/i);
+  assert.throws(() => dataDirectory(['electron'], {}), /profile|user.data.dir/i);
+  assert.throws(() => dataDirectory(['electron'], { USER_DATA_DIR: data }), /profile|user.data.dir/i);
+  assert.throws(() => dataDirectory(argv, { USER_DATA_DIR: 'relative' }), /profile|user.data.dir/i);
+});
+
+test('Windows device names, illegal controls and raw traversal components cannot select a profile', t => {
+  const f = fixture(t);
+  if (process.platform !== 'win32') return;
+  for (const tail of ['NUL', 'nul.txt', 'COM\u00b9', 'CONOUT$', 'AUX .txt', 'bad\u0001name',
+    '.\\child', '..\\child', 'bad.\\child', 'bad \\child', 'bad:stream', 'child\\\\other']) {
+    const value = f.root + '\\' + tail;
+    assert.throws(() => dataDirectory(['electron', '--user-data-dir=' + value], {}), /Windows|profile|user.data.dir/i, tail);
+  }
+  assert.equal(dataDirectory(['electron', '--user-data-dir=' + f.root + '\\'], {}), f.root);
+});
+
+test('direct CLI is disabled and does not create even a synthetic profile', t => {
+  const f = fixture(t);
+  const { spawnSync } = require('node:child_process');
+  const result = spawnSync(process.execPath, [path.join(__dirname, '../hub/home.cjs'), path.dirname(f.destination), '--empty'],
+    { env: { SystemRoot: process.env.SystemRoot || '', CODEX_HOME: f.source }, encoding: 'utf8' });
+  assert.ifError(result.error);
+  assert.notEqual(result.status, 0);
+  assert.match(result.stderr, /disabled|source.only|not supported/i);
+  assert.equal(fs.existsSync(f.destination), false);
 });
 
 test('activation is repeatable with synthetic environment only, and failure does not change it', t => {
   const f = fixture(t);
   const argv = ['electron', '--user-data-dir=' + path.dirname(f.destination)];
-  const env = { CODEX_HOME: f.source, USER_DATA_DIR: path.join(f.root, 'wrong') };
+  const env = { CODEX_HOME: f.source, USER_DATA_DIR: path.dirname(f.destination) };
   const options = { argv, env, defaultHome: f.source };
   assert.equal(activate(options), f.destination);
   assert.equal(activate(options), f.destination);
@@ -273,4 +303,93 @@ test('activation refuses an inherited home alias of an ancestor of the private h
   assert.throws(() => activate({ argv: args, env, defaultHome: f.source }), /must be separate/);
   assert.deepEqual(env, before);
   assert.equal(fs.existsSync(f.destination), false);
+});
+
+test('marker read fails closed if an ancestor redirects after initial path validation', t => {
+  const f = fixture(t);
+  initialize(f);
+  const parent = path.dirname(f.destination);
+  const saved = path.join(f.root, 'saved-parent');
+  const other = path.join(f.root, 'unrelated-parent');
+  const otherHome = path.join(other, 'codex-home');
+  fs.mkdirSync(otherHome, { recursive: true });
+  fs.writeFileSync(path.join(otherHome, marker), '{"version":2,"imported":false}\n');
+  const markerPath = path.join(f.destination, marker);
+  const lstat = fs.lstatSync;
+  const open = fs.openSync;
+  let swapped = false;
+  let readsViaAlias = 0;
+  t.mock.method(fs, 'lstatSync', (target, ...args) => {
+    if (target === markerPath && !swapped) {
+      fs.renameSync(parent, saved);
+      fs.symlinkSync(other, parent, process.platform === 'win32' ? 'junction' : 'dir');
+      swapped = true;
+    }
+    return lstat(target, ...args);
+  });
+  t.mock.method(fs, 'openSync', (target, ...args) => {
+    if (target === markerPath && swapped) readsViaAlias++;
+    return open(target, ...args);
+  });
+  try {
+    assert.throws(() => initialize(f), /changed|junction|symbolic link|ambiguous/i);
+    assert.equal(readsViaAlias, 0);
+  } finally {
+    if (swapped) {
+      assert.ok(lstat(parent).isSymbolicLink());
+      fs.unlinkSync(parent);
+      fs.renameSync(saved, parent);
+    }
+  }
+  assert.deepEqual(fs.readdirSync(otherHome), [marker]);
+});
+
+test('file identity must not collapse distinct 64-bit inode values into the same Number', t => {
+  const f = fixture(t);
+  initialize(f);
+  const markerPath = path.join(f.destination, marker);
+  const lstat = fs.lstatSync;
+  const fstat = fs.fstatSync;
+  const open = fs.openSync;
+  let markerFd;
+  t.mock.method(fs, 'openSync', (target, ...args) => {
+    const fd = open(target, ...args);
+    if (target === markerPath) markerFd = fd;
+    return fd;
+  });
+  t.mock.method(fs, 'lstatSync', (target, options) => {
+    const stat = lstat(target, options);
+    if (target === markerPath) stat.ino = options?.bigint ? 9007199254740993n : Number(9007199254740993n);
+    return stat;
+  });
+  t.mock.method(fs, 'fstatSync', (fd, options) => {
+    const stat = fstat(fd, options);
+    if (fd === markerFd) stat.ino = options?.bigint ? 9007199254740992n : Number(9007199254740992n);
+    return stat;
+  });
+  assert.throws(() => initialize(f), /marker|changed/i);
+});
+
+test('marker changed on the same open file during reading is not accepted', t => {
+  const f = fixture(t);
+  initialize(f);
+  const markerPath = path.join(f.destination, marker);
+  const read = fs.readSync;
+  const open = fs.openSync;
+  let markerFd;
+  let changed = false;
+  t.mock.method(fs, 'openSync', (target, ...args) => {
+    const fd = open(target, ...args);
+    if (target === markerPath) markerFd = fd;
+    return fd;
+  });
+  t.mock.method(fs, 'readSync', (fd, ...args) => {
+    const count = read(fd, ...args);
+    if (fd === markerFd && count > 0 && !changed) {
+      changed = true;
+      fs.writeFileSync(markerPath, 'bad');
+    }
+    return count;
+  });
+  assert.throws(() => initialize(f), /marker|changed/i);
 });

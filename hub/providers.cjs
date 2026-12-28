@@ -117,7 +117,7 @@ function secret(connection) {
 }
 function endpoint(value) {
   const u = new URL(String(value));
-  if (u.username || u.password || u.search || u.hash)
+  if (u.username || u.password || u.href.includes("?") || u.href.includes("#"))
     throw Error("Endpoint must not contain user information, a query, or a fragment.");
   if (
     u.protocol !== "https:" &&
@@ -253,10 +253,14 @@ function remove(id) {
   write(d);
   return view();
 }
-function update(id, changes) {
+function update(id, changes, expectedSnapshot) {
   const d = read();
-  const c = d.connections.find((c) => c.id === id);
-  if (!c) throw Error("Connection not found.");
+  const matches = d.connections.filter((c) => c?.id === id);
+  if (expectedSnapshot !== undefined &&
+      (matches.length !== 1 || JSON.stringify(matches[0]) !== expectedSnapshot))
+    throw Error("Connection changed during validation.");
+  if (matches.length !== 1) throw Error("Connection not found or ambiguous.");
+  const c = matches[0];
   Object.assign(c, changes);
   write(d);
   return c;

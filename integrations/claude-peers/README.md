@@ -1,12 +1,12 @@
 # claude-peers
 
-> **Source safety candidate status:** The historical installation/removal and
-> transport instructions below are retained for reference only. Automatic
-> registration and removal are disabled: `install.mjs` returns exit **78** without
-> resolving profile paths, reading configuration, copying files or deleting
-> existing integrations. Help is read-only and exits 0. Do not interpret this
-> refusal as a successful installation or removal. No live peer capability is
-> claimed.
+> **Source safety candidate status:** Automatic registration and removal are
+> disabled: `install.mjs` returns exit **78** without resolving profile paths,
+> reading configuration, copying files or deleting existing integrations.
+> Exactly one standalone `--help` or `-h` flag is read-only and exits 0; any
+> additional, ambiguous or malformed arguments result in refusal. Do not interpret
+> refusal as a successful installation or removal. The legacy transport
+> description below is historical only; no live peer capability is claimed.
 >
 > Verification for this revision uses only the synthetic preservation tests:
 >
@@ -20,7 +20,7 @@
 A dependency-free Node.js MCP stdio server that exposes local Claude Code
 sessions as Codex tools. It communicates directly with Claude's peer sockets.
 
-## Tools
+## Historical tools (not verified in this candidate)
 
 | Tool | Behavior |
 |---|---|
@@ -31,23 +31,15 @@ sessions as Codex tools. It communicates directly with Claude's peer sockets.
 
 Codex exposes these tools with the `mcp__claude_peers__` prefix.
 
-## Installation
+## Installation and removal (disabled)
 
-The Codex++ installers register the server automatically. Skip registration with
-`SKIP_CLAUDE_PEERS=1` on macOS or `-SkipClaudePeers` on Windows. For manual setup:
+This candidate does not configure or remove the integration. It does not
+resolve a profile path, read or edit TOML, copy server files, or delete an
+existing integration. No configuration ownership may be inferred from a
+directory or table name. Existing files and settings remain untouched.
+Do not start the legacy transport when verifying this source-only candidate.
 
-```sh
-node integrations/claude-peers/install.mjs --codex-home /path/to/.codex
-```
-
-The installer requires an existing `config.toml`, backs it up before each change,
-copies the server to `$CODEX_HOME/mcp/claude-peers`, and manages the
-`[mcp_servers.claude_peers]` table. Repeated installation leaves an identical
-registration unchanged. Other tables and nested environment overrides survive
-updates. Add `--remove` to remove the registration, its subtables and copied files.
-Restart Codex to load the tools. Node.js must be available on PATH.
-
-## Peer transport
+## Historical peer transport (not verified in this candidate)
 
 The server registers itself under `~/.claude/sessions` with a JSON record and a
 private key file. Supported Claude versions can discover it through `ListAgents`
@@ -72,10 +64,11 @@ the highest version recorded for Claude, with a `2.1.0` floor.
 
 ## Validation and limits
 
-Run `node --test tools/test-claude-peers.mjs`. Tests use temporary configuration,
-a private registry and mock peer sockets. On Windows they exercise real named
-pipes and the installer's extracted registration function; they never contact
-running Claude sessions or read real account credentials.
+Use only the filtered synthetic preservation test shown above for this safety
+revision. It tests exact exit status, help/argument ambiguity, read/write denial,
+and byte-identical preservation of fixture files. No transport, peer, network or
+real account data is used. The unfiltered historical suite is outside the
+current verification and should not be run for this candidate.
 
 The original PR reported live Claude transport measurements. The merge review
 verified Windows transport with mocks, not a live Windows Claude round trip.

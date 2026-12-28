@@ -2,6 +2,15 @@
 # A successful report does not prove ownership of an installation and never
 # authorizes installation, migration, shortcut changes, or recursive removal.
 
+function Test-SafetyAmbiguousDeviceOrAlias {
+  param([string]$Name)
+  # Refuse additional DOS console-device names and conservative device digits.
+  # Also refuse common short-name alias syntax: a lexical overlap check cannot
+  # establish the long-name identity, even if the path happens to be absent.
+  return ($Name -match '^(?i:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|CLOCK\$|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3])\s*(?:\.|$)' -or
+    $Name -match '~[0-9]+(?:\.[^.]+)?$')
+}
+
 function ConvertTo-SafetyDirectoryPath {
   param([string]$Candidate, [string]$Label)
   if ([string]::IsNullOrWhiteSpace($Candidate) -or $Candidate -notmatch '^[A-Za-z]:[\\/]') {
@@ -15,7 +24,7 @@ function ConvertTo-SafetyDirectoryPath {
   foreach ($part in $normalized.Substring(3).Split('\')) {
     if ([string]::IsNullOrEmpty($part) -or $part -eq '.' -or $part -eq '..' -or
         $part -match '[<>:"|?*\x00-\x1f]' -or $part.EndsWith('.') -or $part.EndsWith(' ') -or
-        $part -match '^(?i:CON|PRN|AUX|NUL|CLOCK\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])\s*(?:\.|$)') {
+        (Test-SafetyAmbiguousDeviceOrAlias $part)) {
       throw "$Label contains an ambiguous or reserved path component."
     }
   }
@@ -44,7 +53,7 @@ function Assert-SafetyAppName {
   if ([string]::IsNullOrWhiteSpace($AppName) -or $AppName.Length -gt 80 -or
       $AppName -match '[\\/:*?"<>|\x00-\x1f]' -or
       $AppName.EndsWith('.') -or $AppName.EndsWith(' ') -or
-      $AppName -match '^(?i:CON|PRN|AUX|NUL|CLOCK\$|COM[1-9\u00b9\u00b2\u00b3]|LPT[1-9\u00b9\u00b2\u00b3])\s*(?:\.|$)') {
+      (Test-SafetyAmbiguousDeviceOrAlias $AppName)) {
     throw 'AppName must be a non-reserved single file name; no shortcut changes are supported.'
   }
 }
@@ -66,22 +75,61 @@ function Assert-SafetyNotProtectedTarget {
 
   # Source files may reside under these directories. A proposed mutable target
   # must never encompass or reside inside them, even in a dry-run report.
-  $systemRoots = @($env:WINDIR, $env:ProgramFiles, $env:ProgramW6432, ${env:ProgramFiles(x86)})
+  $systemRoots = @(
+    [Environment]::GetFolderPath('Windows'),
+    [Environment]::GetFolderPath('System'),
+    [Environment]::GetFolderPath('SystemX86'),
+    [Environment]::GetFolderPath('ProgramFiles'),
+    [Environment]::GetFolderPath('ProgramFilesX86'),
+    [Environment]::GetFolderPath('CommonApplicationData'),
+    $env:WINDIR, $env:ProgramFiles, $env:ProgramW6432, ${env:ProgramFiles(x86)}
+  )
   foreach ($protected in $systemRoots) {
     if (-not [string]::IsNullOrWhiteSpace($protected) -and
         ((Test-SafetyPathContains $Path $protected) -or (Test-SafetyPathContains $protected $Path))) {
       throw "$Label conflicts with a protected system directory."
     }
   }
+
+  # The original engine's default or explicitly inherited home is never a
+  # proposed install/removal target. This is lexical only; nothing in either
+  # directory is inspected here.
+  $userRoot = [Environment]::GetFolderPath('UserProfile')
+  $engineRoots = @($env:CODEX_HOME)
+  if (-not [string]::IsNullOrWhiteSpace($userRoot)) {
+    $engineRoots += Join-Path $userRoot '.codex'
+  }
+  foreach ($protected in $engineRoots) {
+    if ([string]::IsNullOrWhiteSpace($protected)) { continue }
+    if ($protected -notmatch '^[A-Za-z]:[\\/]') {
+      throw 'Inherited engine home identity is unverified; path safety cannot be established.'
+    }
+    $protected = [IO.Path]::GetFullPath($protected.Replace('/', '\'))
+    if ((Test-SafetyPathContains $Path $protected) -or (Test-SafetyPathContains $protected $Path)) {
+      throw "$Label conflicts with a protected engine home."
+    }
+  }
+}
+
+function Assert-SafetyLocalReadyDrive {
+  param([IO.DriveType]$Type, [bool]$IsReady, [string]$Label)
+  if ($Type -notin @([IO.DriveType]::Fixed, [IO.DriveType]::Removable, [IO.DriveType]::Ram)) {
+    throw "$Label must be on a verified local drive."
+  }
+  if (-not $IsReady) { throw "$Label drive is not ready." }
 }
 
 function Get-SafetyDirectoryStatus {
   param([string]$Path, [string]$Label)
   $root = [IO.Path]::GetPathRoot($Path)
   $drive = [IO.DriveInfo]::new($root)
-  if ($drive.DriveType -notin @([IO.DriveType]::Fixed, [IO.DriveType]::Removable, [IO.DriveType]::Ram)) {
-    throw "$Label must be on a verified local drive."
+  $driveType = $drive.DriveType
+  # Do not probe readiness for unsupported network or unknown drives.
+  $ready = $false
+  if ($driveType -in @([IO.DriveType]::Fixed, [IO.DriveType]::Removable, [IO.DriveType]::Ram)) {
+    $ready = $drive.IsReady
   }
+  Assert-SafetyLocalReadyDrive $driveType $ready $Label
 
   # Inspect ancestors in order. Do not follow a junction / symlink and do not
   # enumerate directory contents. A missing path is not proof of ownership.
@@ -101,6 +149,9 @@ function Get-SafetyDirectoryStatus {
     }
     if (($item.Attributes -band [IO.FileAttributes]::ReparsePoint) -ne 0) {
       throw "$Label uses a reparse point; ownership and path identity are unverified."
+    }
+    if (-not [string]::Equals($item.Name, $component, [StringComparison]::OrdinalIgnoreCase)) {
+      throw "$Label resolves to an unexpected directory name; path identity is unverified."
     }
   }
   return 'existing-unverified'
@@ -129,6 +180,7 @@ function New-WindowsSafetyReport {
     mode = 'read-only-safety-check'
     action = $Action
     mutationsAuthorized = $false
+    pathIdentity = 'unverified-lexical-only'
     source = $source
     sourceStatus = $sourceStatus
     destination = $destination

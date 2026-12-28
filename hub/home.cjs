@@ -13,15 +13,18 @@ function absolutePath(value, label) {
     throw Error(label + ' must be a fully qualified absolute path.');
   if (process.platform === 'win32') {
     // A drive-local path, not a current-drive-relative, device, UNC or ADS path.
-    if (!/^[a-z]:[\\/]/i.test(value) || value.slice(3).split(/[\\/]+/).some(part =>
-      /[:*?"<>|]/.test(part) || (part !== '.' && part !== '..' && /[. ]$/.test(part))))
+    const parts = value.slice(3).split(/[\\/]/);
+    if (!/^[a-z]:[\\/]/i.test(value) || parts.some((part, index) =>
+      (!part && index !== parts.length - 1) || part === '.' || part === '..' ||
+      /[\x00-\x1f\x7f:*?"<>|]/.test(part) || /[. ]$/.test(part) ||
+      /^(?:CON|PRN|AUX|NUL|COM[0-9\u00b9\u00b2\u00b3]|LPT[0-9\u00b9\u00b2\u00b3]|CONIN\$|CONOUT\$|CLOCK\$)$/i.test(part.split('.')[0].trimEnd())))
       throw Error(label + ' must be an unambiguous local Windows path.');
   }
   return path.resolve(value);
 }
 
 function statIfPresent(target) {
-  try { return fs.lstatSync(target); }
+  try { return fs.lstatSync(target, { bigint: true }); }
   catch (error) {
     if (error.code === 'ENOENT') return null;
     throw error;
@@ -60,34 +63,61 @@ function assertSeparate(source, destination) {
 }
 
 function assertDirectPath(target) {
-  // The private home must not redirect writes into another profile, including
-  // through an existing parent junction. Check absent ancestors too.
+  // Inspect ancestors before descendants, so an existing parent junction
+  // does not redirect even marker metadata reads to another profile.
+  const ancestors = [];
   for (let current = target;; current = path.dirname(current)) {
+    ancestors.unshift(current);
+    if (path.dirname(current) === current) break;
+  }
+  const snapshot = [];
+  let missing = false;
+  for (const current of ancestors) {
     const stat = statIfPresent(current);
     if (stat?.isSymbolicLink()) throw Error('Destination home must not use a symbolic link or junction.');
     if (stat && !stat.isDirectory()) throw Error('Destination home must be a directory.');
-    if (path.dirname(current) === current) break;
+    if (stat && (missing || stat.ino === 0n)) throw Error('Destination home is ambiguous or changed during validation.');
+    if (!stat) missing = true;
+    snapshot.push({ current, stat });
   }
+  return snapshot;
 }
 
 function sameFile(a, b) {
-  return a.dev === b.dev && a.ino === b.ino;
+  // Node numeric Stats may round distinct 64-bit filesystem identities.
+  return typeof a.ino === 'bigint' && a.ino !== 0n && a.dev === b.dev && a.ino === b.ino;
 }
 
-function readMarker(destination) {
+function assertStablePath(snapshot) {
+  for (const { current, stat } of snapshot) {
+    if (!stat) continue;
+    const actual = statIfPresent(current);
+    if (!actual?.isDirectory() || actual.isSymbolicLink() || !sameFile(actual, stat))
+      throw Error('Destination home changed or redirects through a junction; initialization refused.');
+  }
+}
+
+function markerUnchanged(a, b) {
+  return a.isFile() && b.isFile() && a.nlink === 1n && b.nlink === 1n &&
+    sameFile(a, b) && a.size === b.size && a.mtimeNs === b.mtimeNs && a.ctimeNs === b.ctimeNs;
+}
+
+function readMarker(destination, snapshot) {
+  assertStablePath(snapshot);
   const file = path.join(destination, marker);
   const stat = statIfPresent(file);
   if (!stat) throw Error('Codex++ home already contains uninitialized data; choose a new private home.');
-  if (!stat.isFile() || stat.nlink !== 1 || stat.size < 1 || stat.size > maxMarkerBytes)
+  if (!stat.isFile() || stat.nlink !== 1n || stat.size < 1n || stat.size > BigInt(maxMarkerBytes))
     throw Error('Invalid Codex++ home marker; profile has not been changed.');
 
+  assertStablePath(snapshot);
   const fd = fs.openSync(file, fs.constants.O_RDONLY | (fs.constants.O_NOFOLLOW || 0));
   let raw;
   try {
-    const opened = fs.fstatSync(fd);
-    if (!opened.isFile() || opened.nlink !== 1 || !sameFile(opened, stat) ||
-        opened.size < 1 || opened.size > maxMarkerBytes)
-      throw Error('Invalid Codex++ home marker; profile has not been changed.');
+    const opened = fs.fstatSync(fd, { bigint: true });
+    if (!markerUnchanged(opened, stat))
+      throw Error('Invalid or changed Codex++ home marker; profile has not been changed.');
+    assertStablePath(snapshot);
     const buffer = Buffer.alloc(maxMarkerBytes + 1);
     let length = 0;
     while (length < buffer.length) {
@@ -95,7 +125,13 @@ function readMarker(destination) {
       if (!count) break;
       length += count;
     }
-    if (length > maxMarkerBytes) throw Error('Invalid Codex++ home marker; profile has not been changed.');
+    const final = fs.fstatSync(fd, { bigint: true });
+    assertStablePath(snapshot);
+    const named = statIfPresent(file);
+    if (length > maxMarkerBytes || BigInt(length) !== opened.size || !markerUnchanged(final, opened) ||
+        !named || !markerUnchanged(named, opened))
+      throw Error('Invalid or changed Codex++ home marker; profile has not been changed.');
+    assertStablePath(snapshot);
     raw = buffer.subarray(0, length).toString('utf8').trim();
   } finally { fs.closeSync(fd); }
 
@@ -114,13 +150,23 @@ function readMarker(destination) {
 function prepareDestination(source, destination) {
   destination = absolutePath(destination, 'Destination home');
   assertSeparate(source, destination);
-  assertDirectPath(destination);
-  return destination;
+  return { destination, snapshot: assertDirectPath(destination) };
 }
 
-function createCleanHome(destination) {
-  fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
-  assertDirectPath(destination);
+function createCleanHome(destination, snapshot) {
+  // Do not use recursive mkdir: a newly inserted ancestor must never become
+  // an implicit parent of the private home.
+  for (const entry of snapshot.slice(0, -1)) {
+    if (entry.stat) continue;
+    assertStablePath(snapshot);
+    fs.mkdirSync(entry.current, { mode: 0o700 });
+    const created = statIfPresent(entry.current);
+    if (!created?.isDirectory() || created.isSymbolicLink() || created.ino === 0n)
+      throw Error('Destination home parent changed during initialization.');
+    entry.stat = created;
+    assertStablePath(snapshot);
+  }
+  assertStablePath(snapshot);
   // mkdir is exclusive. Never remove or replace an existing destination,
   // including an empty directory or one created by a concurrent initializer.
   fs.mkdirSync(destination, { mode: 0o700 });
@@ -128,33 +174,54 @@ function createCleanHome(destination) {
   let temporary;
   let temporaryStat;
   try {
-    assertDirectPath(destination);
-    directory = fs.lstatSync(destination);
+    directory = statIfPresent(destination);
+    if (!directory?.isDirectory() || directory.isSymbolicLink() || directory.ino === 0n)
+      throw Error('Destination home changed during initialization.');
+    snapshot.at(-1).stat = directory;
+    assertStablePath(snapshot);
     temporary = path.join(destination, '.home-marker-' + randomUUID() + '.tmp');
     const fd = fs.openSync(temporary, 'wx', 0o600);
     try {
-      temporaryStat = fs.fstatSync(fd);
+      temporaryStat = fs.fstatSync(fd, { bigint: true });
+      assertStablePath(snapshot);
       fs.writeFileSync(fd, markerContents + '\n');
       fs.fsyncSync(fd);
     } finally { fs.closeSync(fd); }
 
     // Publish a complete marker atomically without overwriting any existing
     // marker. An interrupted initialization remains uninitialized (fail closed).
+    assertStablePath(snapshot);
+    const currentTemporary = statIfPresent(temporary);
+    if (!currentTemporary?.isFile() || currentTemporary.nlink !== 1n || !sameFile(currentTemporary, temporaryStat))
+      throw Error('Temporary Codex++ home marker changed during initialization.');
+    assertStablePath(snapshot);
     fs.linkSync(temporary, path.join(destination, marker));
+    assertStablePath(snapshot);
+    const published = statIfPresent(path.join(destination, marker));
+    const linkedTemporary = statIfPresent(temporary);
+    if (!published?.isFile() || !linkedTemporary?.isFile() || published.nlink !== 2n ||
+        linkedTemporary.nlink !== 2n || !sameFile(published, temporaryStat) || !sameFile(linkedTemporary, temporaryStat))
+      throw Error('Codex++ home marker changed during publication.');
+    assertStablePath(snapshot);
     fs.unlinkSync(temporary);
     temporaryStat = null;
-    readMarker(destination);
+    readMarker(destination, snapshot);
   } catch (error) {
     // Clean up only files we created and only this empty directory. If anything
     // has changed or another writer has placed data inside, leave it untouched.
     if (temporaryStat) {
       try {
+        assertStablePath(snapshot);
         const current = statIfPresent(temporary);
-        if (current?.isFile() && sameFile(current, temporaryStat)) fs.unlinkSync(temporary);
+        if (current?.isFile() && sameFile(current, temporaryStat)) {
+          assertStablePath(snapshot);
+          fs.unlinkSync(temporary);
+        }
       } catch { /* preserve unknown state */ }
     }
     if (directory) {
       try {
+        assertStablePath(snapshot);
         const current = statIfPresent(destination);
         if (current?.isDirectory() && !current.isSymbolicLink() && sameFile(current, directory))
           fs.rmdirSync(destination);
@@ -172,37 +239,45 @@ function originalHome() {
 function initialize({ source = originalHome(), destination, importHistory = false }) {
   if (importHistory !== false)
     throw Error('Automatic or direct history import is not supported. Use a separately reviewed history-only export/import.');
-  destination = prepareDestination(source, destination);
-  if (statIfPresent(destination)) {
-    readMarker(destination);
-    return destination;
+  const prepared = prepareDestination(source, destination);
+  if (prepared.snapshot.at(-1).stat) {
+    readMarker(prepared.destination, prepared.snapshot);
+    return prepared.destination;
   }
-  return createCleanHome(destination);
+  return createCleanHome(prepared.destination, prepared.snapshot);
 }
 
 function dataDirectory(argv = process.argv, env = process.env) {
+  // Only the exact explicit spelling recognized by the launcher is accepted.
+  // Never guess a profile or silently override a conflicting inherited value.
+  if (!Array.isArray(argv) || argv.some(arg => typeof arg !== 'string'))
+    throw Error('Invalid --user-data-dir arguments.');
   const values = [];
-  for (let index = 0; index < argv.length; index++) {
-    const arg = argv[index];
-    if (arg.startsWith('--user-data-dir=')) values.push(arg.slice('--user-data-dir='.length));
-    else if (arg === '--user-data-dir') {
-      const value = argv[++index];
-      if (!value || value.startsWith('-')) throw Error('Invalid --user-data-dir argument.');
-      values.push(value);
-    }
+  let terminated = false;
+  for (const arg of argv) {
+    if (arg === '--') terminated = true;
+    if (!/^--user-data-dir(?:=|$)/i.test(arg)) continue;
+    if (terminated || !arg.startsWith('--user-data-dir='))
+      throw Error('Use one explicit --user-data-dir=<absolute-profile-path> argument.');
+    values.push(arg.slice('--user-data-dir='.length));
   }
-  if (values.length > 1) throw Error('Duplicate --user-data-dir arguments are not supported.');
-  if (values.length) return absolutePath(values[0], '--user-data-dir');
-  if (env.USER_DATA_DIR !== undefined) return absolutePath(env.USER_DATA_DIR, 'USER_DATA_DIR');
-  const fallback = process.platform === 'win32'
-    ? path.join(env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'CodexPP')
-    : path.join(os.homedir(), 'Library', 'Application Support', 'CodexPP');
-  return absolutePath(fallback, 'Default user data directory');
+  if (values.length !== 1) throw Error('Exactly one explicit --user-data-dir profile is required.');
+  const selected = absolutePath(values[0], '--user-data-dir');
+  if (selected === path.parse(selected).root)
+    throw Error('--user-data-dir must identify a profile directory, not its filesystem root.');
+  if (env.USER_DATA_DIR !== undefined) {
+    const inherited = absolutePath(env.USER_DATA_DIR, 'USER_DATA_DIR profile');
+    const normalize = value => process.platform === 'win32' ? value.toLowerCase() : value;
+    if (normalize(selected) !== normalize(inherited))
+      throw Error('USER_DATA_DIR disagrees with the explicit --user-data-dir profile.');
+  }
+  return selected;
 }
 
-// A portable installer never imports the machine's existing CLI credentials.
+// Exported clean initialization remains available for synthetic source tests.
 function initializeEmpty(destination, { source = originalHome() } = {}) {
-  return createCleanHome(prepareDestination(source, destination));
+  const prepared = prepareDestination(source, destination);
+  return createCleanHome(prepared.destination, prepared.snapshot);
 }
 
 function activate({ argv = process.argv, env = process.env, defaultHome = path.join(os.homedir(), '.codex') } = {}) {
@@ -224,11 +299,6 @@ function activate({ argv = process.argv, env = process.env, defaultHome = path.j
 module.exports = { initialize, initializeEmpty, activate, dataDirectory, assertSeparate };
 
 if (require.main === module) {
-  const [data, option, ...extra] = process.argv.slice(2);
-  if (!data || (option !== undefined && option !== '--empty') || extra.length)
-    throw Error('Usage: node hub/home.cjs <absolute-user-data-dir> [--empty]');
-  const destination = path.join(absolutePath(data, 'User data directory'), 'codex-home');
-  if (option === '--empty') initializeEmpty(destination);
-  else initialize({ destination });
-  console.log('Codex++ clean private home is ready; existing profiles were not imported.');
+  console.error('Direct home initialization is disabled in this source-only safety revision.');
+  process.exitCode = 78;
 }

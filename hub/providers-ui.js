@@ -3,7 +3,11 @@ let view = null,
   editing = null,
   models = [],
   busy = false,
-  dirty = false;
+  dirty = false,
+  disposed = false;
+// The injection wrapper already declares `dialog`; keep this local name distinct.
+const finish = $("finish");
+const providerDialogHost = finish?.getRootNode()?.host?.closest("dialog");
 const locked = new Map();
 const el = (tag, text, className) => {
   const e = document.createElement(tag);
@@ -16,7 +20,9 @@ function status(text, error = false) {
   $("status").classList.toggle("error", error);
 }
 async function call(method, ...args) {
+  if (isDisposed()) throw Error("Provider settings closed.");
   const r = await window.providers.call(method, ...args);
+  if (isDisposed()) throw Error("Provider settings closed.");
   if (!r?.ok) throw Error("Operation failed.");
   return r.data;
 }
@@ -49,6 +55,19 @@ function discardEditor() {
   models = [];
   dirty = false;
 }
+function dispose() {
+  if (disposed) return;
+  disposed = true;
+  view = null;
+  discardEditor();
+  $("cards").replaceChildren();
+  $("usage-cards").replaceChildren();
+}
+function isDisposed() {
+  // close() changes `.open` before its asynchronous close event fires.
+  if (providerDialogHost?.open === false) dispose();
+  return disposed;
+}
 function mayDiscard() {
   return $("editor").hidden || (!dirty && !$("api-key").value) ||
     confirm("Discard unsaved provider settings?");
@@ -68,14 +87,15 @@ function acceptView(next) {
   view = next;
 }
 async function run(fn) {
-  if (busy) return false;
+  if (busy || isDisposed()) return false;
   busy = true;
   lockControls();
   for (const id of ["connections", "usage", "editor"]) $(id).setAttribute("aria-busy", "true");
   try {
     await fn();
-    return true;
+    return !isDisposed();
   } catch {
+    if (isDisposed()) return false;
     // A failed acknowledgement is not proof that a requested change was rolled back.
     invalidateView();
     status("Operation failed or its result is unknown. Unsaved editor fields were cleared; refresh local state before retrying.", true);
@@ -84,7 +104,7 @@ async function run(fn) {
     for (const [control, disabled] of locked) control.disabled = disabled;
     locked.clear();
     busy = false;
-    syncAvailability();
+    if (!isDisposed()) syncAvailability();
   }
 }
 function button(label, fn) {
@@ -159,14 +179,16 @@ function render() {
         if (
           !mayDiscard() || !confirm(
             c.label +
-              ": delete this connection? Its existing chats cannot continue until it is reconnected.",
+              ": delete this connection? Existing chat history is retained. Sending external conversations remains disabled in this revision.",
           )
         )
           return;
         discardEditor();
         acceptView(await call("remove", c.id));
         render();
-        status("Connection deleted.");
+        if (view.connections.some(entry => entry.id === c.id))
+          status("Deletion not confirmed. Refresh local state before retrying.", true);
+        else status("Connection deleted.");
       }),
     );
     card.append(actions);
@@ -280,7 +302,7 @@ function presetChanged() {
   modelRows();
 }
 function edit(c = null) {
-  if (!view || !mayDiscard()) return;
+  if (isDisposed() || !view || !mayDiscard()) return;
   discardEditor();
   editing = c?.id ?? null;
   $("editor").hidden = false;
@@ -344,6 +366,7 @@ async function verifyConnection(id, saved = false) {
         "Last verification passed; future availability is not guaranteed.");
     else status((saved ? "Saved. " : "") + "Verification did not confirm a ready connection.", true);
   } catch {
+    if (isDisposed()) return;
     // Discovery can change stored status before returning an error. Re-read only
     // local state; do not repeat the remote verification or claim save failed.
     try {
@@ -353,13 +376,14 @@ async function verifyConnection(id, saved = false) {
       render();
       status((saved ? "Saved. " : "") + "Verification failed. Local configuration reread; current availability is unconfirmed.", true);
     } catch {
+      if (isDisposed()) return;
       invalidateView();
       status((saved ? "Saved. " : "") + "Verification failed and local status is unknown. Refresh local state.", true);
     }
   }
 }
 function submitForm(discover = false) {
-  if (busy || !view || $("editor").hidden) return false;
+  if (busy || isDisposed() || !view || $("editor").hidden) return false;
   // Native validity must be checked before fields are disabled by run().
   if (!$("form").reportValidity()) return false;
   const input = {
@@ -580,9 +604,7 @@ $("retry-view").onclick = () => {
   return run(loadView);
 };
 // In the injected dialog, Escape otherwise closes even when its button is disabled.
-const finish = $("finish");
-const dialog = finish?.getRootNode()?.host?.closest("dialog");
-if (finish && dialog) {
+if (finish && providerDialogHost) {
   const close = finish.onclick;
   finish.onclick = event => {
     if (busy || !mayDiscard()) {
@@ -592,10 +614,10 @@ if (finish && dialog) {
     discardEditor();
     close?.call(finish, event);
   };
-  dialog.addEventListener("cancel", event => {
+  providerDialogHost.addEventListener("cancel", event => {
     if (busy || !mayDiscard()) event.preventDefault();
     else discardEditor();
   });
-  dialog.addEventListener("close", discardEditor, { once: true });
+  providerDialogHost.addEventListener("close", dispose, { once: true });
 }
 run(loadView);

@@ -24,24 +24,50 @@ function fixture(t) {
 function safetyFixture(t) {
   const dir = fs.mkdtempSync(path.join(root, '.safety-config-fixture-'));
   t.after(() => {
-    assert.equal(path.dirname(path.resolve(dir)), path.resolve(root));
-    assert.ok(path.basename(dir).startsWith('.safety-config-fixture-'));
-    fs.rmSync(dir, { recursive: true, force: true });
+    const info = fs.lstatSync(dir);
+    assert.ok(info.isDirectory() && !info.isSymbolicLink(), 'fixture directory was replaced');
+    const resolvedDir = fs.realpathSync(dir);
+    assert.equal(path.dirname(resolvedDir), fs.realpathSync(root));
+    assert.ok(path.basename(resolvedDir).startsWith('.safety-config-fixture-'));
+    fs.rmSync(resolvedDir, { recursive: true, force: true });
   });
   return dir;
 }
 
-function invokeSafetyInstaller(dir, args, mode, before = snapshot(dir)) {
-  // Never rely on any inherited profile or home when exercising a legacy
-  // version of this script. Every fallback points into this synthetic fixture.
-  const env = { ...process.env, CODEX_HOME: dir, HOME: dir, USERPROFILE: dir };
-  const result = spawnSync(process.execPath, [path.join(integration, 'install.mjs'), ...args],
-    { encoding: 'utf8', env });
+function syntheticInstallerEnvironment(dir) {
+  // A child test cannot inherit credentials, preload hooks (NODE_OPTIONS) or
+  // host profile paths. Preserve only basic OS values needed to start Node.
+  const env = {};
+  for (const key of ['SystemRoot', 'WINDIR']) {
+    if (process.env[key]) env[key] = process.env[key];
+  }
+  return {
+    ...env,
+    CODEX_HOME: dir, HOME: dir, USERPROFILE: dir,
+    LOCALAPPDATA: dir, APPDATA: dir, TEMP: dir, TMP: dir, TMPDIR: dir,
+  };
+}
+
+function runSafetyInstaller(dir, args, { restrictFiles = false } = {}) {
+  const script = path.join(integration, 'install.mjs');
+  const restriction = restrictFiles ? ['--permission', '--allow-fs-read=' + script] : [];
+  const result = spawnSync(process.execPath, [...restriction, script, ...args], {
+    encoding: 'utf8', env: syntheticInstallerEnvironment(dir), cwd: dir,
+    windowsHide: true, timeout: 10000, maxBuffer: 65536,
+  });
+  assert.equal(result.error, undefined, 'installer fixture process must start and terminate');
+  assert.equal(result.signal, null, 'installer fixture must not be killed');
+  return result;
+}
+
+function invokeSafetyInstaller(dir, args, mode, before = snapshot(dir), options = {}) {
+  const result = runSafetyInstaller(dir, args, options);
   assert.deepEqual(snapshot(dir), before, 'every operation must leave the synthetic profile byte-identical');
   assert.equal(result.status, 78, result.stderr);
-  assert.match(result.stderr, mode === 'remove'
-    ? /claude-peers automatic removal disabled; configuration and files preserved/
-    : /claude-peers automatic registration disabled; configuration and files preserved/);
+  assert.equal(result.stdout, '', 'refusal must not produce misleading success output');
+  assert.equal(result.stderr.trim(), mode === 'remove'
+    ? '==> claude-peers automatic removal disabled; configuration and files preserved'
+    : '==> claude-peers automatic registration disabled; configuration and files preserved');
 }
 
 function snapshot(dir, relative = '') {
@@ -135,11 +161,52 @@ test('installer CLI preserves the synthetic fallback profile', t => {
 test('installer CLI help is read-only and distinguishes disabled operations', t => {
   const dir = safetyFixture(t);
   const before = snapshot(dir);
-  const result = spawnSync(process.execPath, [path.join(integration, 'install.mjs'), '--help'],
-    { encoding: 'utf8', env: { ...process.env, CODEX_HOME: dir, USERPROFILE: dir, HOME: dir } });
-  assert.equal(result.status, 0, result.stderr);
-  assert.match(result.stdout, /Automatic registration and removal are disabled/);
-  assert.deepEqual(snapshot(dir), before);
+  for (const help of ['--help', '-h']) {
+    const result = runSafetyInstaller(dir, [help]);
+    assert.equal(result.status, 0, result.stderr);
+    assert.equal(result.stderr, '');
+    assert.match(result.stdout, /Automatic registration and removal are disabled/);
+    assert.deepEqual(snapshot(dir), before);
+  }
+});
+
+test('installer CLI refuses every mixed or malformed help invocation', t => {
+  const dir = safetyFixture(t);
+  fs.writeFileSync(path.join(dir, 'config.toml'), '# synthetic keep\n');
+  const before = snapshot(dir);
+  for (const args of [
+    ['--remove', '--help'], ['-h', '--remove'], ['--codex-home', '--help'],
+    ['--codex-home', '-h'], ['--help', '--codex-home', dir], ['--help', '--help'],
+    ['--', '--help'], ['--help', '--unknown'],
+  ]) {
+    invokeSafetyInstaller(dir, args, args.includes('--remove') ? 'remove' : 'install', before);
+  }
+});
+
+test('installer safety rejects ambiguous profile arguments without disclosure or mutation', t => {
+  const dir = safetyFixture(t);
+  const notDirectory = path.join(dir, 'synthetic-private-path-sentinel.txt');
+  fs.writeFileSync(notDirectory, 'synthetic contents');
+  const absent = path.join(dir, 'synthetic-private-path-absent');
+  const before = snapshot(dir);
+  for (const args of [
+    ['--codex-home'], ['--codex-home', ''], ['--codex-home', notDirectory],
+    ['--codex-home', absent], ['--unknown', absent], ['--codex-home', absent, '--codex-home', dir],
+    ['--codex-home', absent, '--remove'], ['--remove', '--remove'],
+  ]) {
+    invokeSafetyInstaller(dir, args, args.includes('--remove') ? 'remove' : 'install', before);
+  }
+  assert.equal(fs.existsSync(absent), false);
+});
+
+test('installer safety refusal works even with all profile reads and writes denied by Node', t => {
+  const dir = safetyFixture(t);
+  fs.writeFileSync(path.join(dir, 'config.toml'), '# synthetic inaccessible file\n');
+  const before = snapshot(dir);
+  // Node grants access only to the installer script, never to the fixture.
+  // This tests refusal without granting even read access to a pretend home.
+  invokeSafetyInstaller(dir, ['--codex-home', dir], 'install', before, { restrictFiles: true });
+  invokeSafetyInstaller(dir, ['--codex-home', dir, '--remove'], 'remove', before, { restrictFiles: true });
 });
 
 

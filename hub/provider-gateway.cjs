@@ -18,8 +18,27 @@ function headers(c, session, protocol) {
   return h;
 }
 async function discover(id) {
-  const c = providers.read().connections.find((c) => c.id === id);
-  if (!c) throw Error("Connection not found.");
+  // Validate persisted metadata again before decrypting any key or issuing GET.
+  // Old or malformed store entries are not trusted merely because an ID matches.
+  if (typeof id !== "string" || !/^[a-zA-Z0-9_-]{1,100}$/.test(id))
+    throw Error("Invalid connection ID.");
+  const matches = providers.read().connections.filter((c) => c?.id === id);
+  if (matches.length !== 1) throw Error("Connection not found or ambiguous.");
+  const c = matches[0];
+  try {
+    if (typeof c.endpoint !== "string" ||
+        providers.endpoint(c.endpoint) !== c.endpoint ||
+        typeof c.providerId !== "string" ||
+        !/^[a-zA-Z0-9_-]{1,100}$/.test(c.providerId) ||
+        (c.secret != null && typeof c.secret !== "string") ||
+        !Array.isArray(c.models) ||
+        c.models.some((m) => !m || typeof m.id !== "string"))
+      throw Error("Invalid persisted connection.");
+  } catch {
+    throw Error("Invalid persisted connection. Review the saved settings.");
+  }
+  const expectedSnapshot = JSON.stringify(c);
+  const models = [];
   try {
     const r = await fetch(c.endpoint + "/models", {
       headers: headers(
@@ -39,7 +58,6 @@ async function discover(id) {
     const curated = preset.models ?? [];
     const old = new Map(c.models.map((m) => [m.id, m]));
     const seen = new Set();
-    const models = [];
     for (const item of list.slice(0, 500)) {
       const modelId = String(item.id ?? item.name ?? "");
       if (!modelId || modelId.length > 200 || seen.has(modelId)) continue;
@@ -66,35 +84,28 @@ async function discover(id) {
         definition.defaultEffort = previous.defaultEffort;
       models.push(providers.model(definition));
     }
-    // A delayed discovery must not overwrite a changed/deleted connection or its key.
-    const current = providers.read().connections.find((x) => x.id === id);
-    if (
-      !current ||
-      current.endpoint !== c.endpoint ||
-      current.secret !== c.secret
-    )
-      throw Error("Connection changed during validation.");
+  } catch {
+    // Only the same unchanged connection may receive a failure status.
+    // Do not persist remote-provided error text.
     providers.update(id, {
-      models,
-      status: "ready",
+      status: "offline",
       checkedAt: Date.now(),
-      lastError: null,
-      cooldownUntil: null,
-    });
-    return providers.view();
-  } catch (e) {
-    if (providers.read().connections.some((x) => x.id === id))
-      providers.update(id, {
-        status: "offline",
-        checkedAt: Date.now(),
-        lastError: e.message.startsWith("Model")
-          ? e.message
-          : "Connection validation failed.",
-      });
+      lastError: "Connection validation failed.",
+    }, expectedSnapshot);
     throw Error(
       "Unable to reach the provider. Check the endpoint and API key.",
     );
   }
+  // The check and write are synchronous on the final store read. A response
+  // against prior settings cannot overwrite any edited/deleted connection.
+  providers.update(id, {
+    models,
+    status: "ready",
+    checkedAt: Date.now(),
+    lastError: null,
+    cooldownUntil: null,
+  }, expectedSnapshot);
+  return providers.view();
 }
 // No caller-provided thread ID or unbound ticket establishes trusted consent
 // for the full conversation. Disable dispatch at every public entry point,

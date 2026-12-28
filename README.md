@@ -2,6 +2,10 @@
 
 > **Защитная ревизия исходников (не релиз).** Эта ветка предназначена только для проверки сохранности данных и конфиденциальности на синтетических fixtures. Установка и автоматическое удаление Windows-копии отключены; автоматический импорт профиля и внешняя отправка контекста заблокированы. Не запускайте исторические инструкции установки, патчеры, живые тесты и другие неподтверждённые legacy-компоненты из этой ветки. Оригинальный клиент не изменяется. См. [границы и критерии проверки](docs/windows-safety-candidate.md).
 
+**QA2: 83/83 Node-тестов и 47/47 проверок Windows.** [Отчёт повторной верификации](docs/safety-verification-qa2.md).
+
+<details><summary>Историческая документация исходного проекта — не применять инструкции установки в этой ветке</summary>
+
 ## Установка на Mac
 
 Для Mac с Apple Silicon и macOS 14+ скачайте [**CodexPP-macOS.zip**](https://github.com/SabirDzh/codex-plus-plus/releases/latest/download/CodexPP-macOS.zip), распакуйте его и откройте **Install.command**. Или выполните в Терминале одну команду.
@@ -361,3 +365,5 @@ On Windows the engine is `%LOCALAPPDATA%\Programs\CodexPP\resources\codex.exe`.
   returning an error.
 - Logging out of the native account moves `~/.codex/auth.json` to a timestamped
   backup under `USER_DATA_DIR` rather than deleting it.
+
+</details>

@@ -2,4 +2,4 @@
 // raw targets, paths or timestamps, and does not read authorization files.
 import { runDiagnosticCli } from './live-log-errors.mjs';
 
-process.exitCode = runDiagnosticCli(process.argv.slice(2), 'sandbox');
+if (import.meta.main) process.exitCode = runDiagnosticCli(process.argv.slice(2), 'sandbox');

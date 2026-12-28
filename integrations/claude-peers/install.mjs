@@ -7,7 +7,9 @@ import process from "node:process";
 // safety revision neither operation reads or changes any profile. In
 // particular, --codex-home and inherited home variables are never resolved.
 const args = process.argv.slice(2);
-if (args.includes("--help") || args.includes("-h")) {
+// Only a standalone help request is successful. Mixed/malformed options must
+// not be mistaken by an automation wrapper for successful installation/removal.
+if (args.length === 1 && (args[0] === "--help" || args[0] === "-h")) {
   console.log("Automatic registration and removal are disabled in this safety revision.");
   console.log("Existing configuration and files are preserved.");
 } else {

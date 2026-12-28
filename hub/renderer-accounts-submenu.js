@@ -456,7 +456,7 @@
       hidePanel();
       closeMenu();
     } catch (error) {
-      showError(String(error?.message || error));
+      showError('Не удалось подтвердить переключение аккаунта. Проверьте его состояние в настройках.');
     }
   }
 

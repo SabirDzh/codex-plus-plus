@@ -133,3 +133,145 @@ test("settings and historical route metadata remain readable without dispatch or
   assert.equal(f.io.fetches, 0);
   assert.equal(f.io.secrets, 0);
 });
+
+function discoveryFixture(fetcher) {
+  const f = fixture();
+  const state = JSON.parse(f.original);
+  const io = { secretReads: 0, fetches: [], updates: [] };
+  const clone = (x) => JSON.parse(JSON.stringify(x));
+  const providers = {
+    endpoint: f.providers.endpoint,
+    model: f.providers.model,
+    read: () => clone(state),
+    PRESETS: { custom: { protocol: "responses" } },
+    secret() { io.secretReads++; return "synthetic-key"; },
+    update(id, changes, expected) {
+      const matches = state.connections.filter((c) => c.id === id);
+      if (expected !== undefined &&
+          (matches.length !== 1 || JSON.stringify(matches[0]) !== expected))
+        throw Error("Connection changed during validation.");
+      io.updates.push({ id, changes: clone(changes) });
+      Object.assign(matches[0], changes);
+    },
+    view: () => ({ ready: true }),
+  };
+  const module = { exports: {} };
+  vm.runInNewContext(fs.readFileSync(path.join(root, "provider-gateway.cjs"), "utf8"), {
+    module, exports: module.exports,
+    require(name) {
+      if (name !== "./providers.cjs") throw Error("Unexpected module: " + name);
+      return providers;
+    },
+    AbortSignal,
+    fetch(url, options) {
+      io.fetches.push({ url, options });
+      return fetcher ? fetcher() : Promise.resolve({
+        ok: true,
+        json: async () => ({ data: [{ id: "example" }] }),
+      });
+    },
+  }, { filename: "provider-gateway.cjs" });
+  return { state, io, discover: module.exports.discover };
+}
+
+test("settings-only discovery rejects unknown, duplicate and invalid persisted destinations before key access or network", async () => {
+  for (const variant of [
+    "unknown", "duplicate", "plain-http", "embedded-credentials", "noncanonical",
+    "empty-query", "empty-fragment", "invalid-model-list", "invalid-provider-id",
+  ]) {
+    const f = discoveryFixture();
+    if (variant === "duplicate") f.state.connections.push({ ...f.state.connections[0] });
+    if (variant === "plain-http") f.state.connections[0].endpoint = "http://example.invalid/v1";
+    if (variant === "embedded-credentials") f.state.connections[0].endpoint = "https://user:pass@example.invalid/v1";
+    if (variant === "noncanonical") f.state.connections[0].endpoint = "https://example.invalid/v1/";
+    if (variant === "empty-query") f.state.connections[0].endpoint = "https://example.invalid/v1?";
+    if (variant === "empty-fragment") f.state.connections[0].endpoint = "https://example.invalid/v1#";
+    if (variant === "invalid-model-list") f.state.connections[0].models = [null];
+    if (variant === "invalid-provider-id") f.state.connections[0].providerId = "bad/provider";
+    const before = JSON.stringify(f.state);
+    await assert.rejects(f.discover(variant === "unknown" ? "unknown" : "example-id"));
+    assert.equal(f.io.secretReads, 0, variant);
+    assert.equal(f.io.fetches.length, 0, variant);
+    assert.equal(f.io.updates.length, 0, variant);
+    assert.equal(JSON.stringify(f.state), before, variant);
+  }
+});
+
+test("failed delayed settings discovery cannot mark a replaced connection offline", async () => {
+  let reject;
+  const pending = new Promise((_, fail) => { reject = fail; });
+  const f = discoveryFixture(() => pending);
+  const request = f.discover("example-id");
+  f.state.connections[0].endpoint = "https://replacement.invalid/v1";
+  f.state.connections[0].secret = "replacement-placeholder";
+  const before = JSON.stringify(f.state);
+  reject(Error("network failure"));
+  await assert.rejects(request);
+  assert.equal(f.io.updates.length, 0);
+  assert.equal(JSON.stringify(f.state), before);
+});
+
+test("successful delayed settings discovery cannot overwrite new settings on the same endpoint", async () => {
+  let resolve;
+  const pending = new Promise((finish) => { resolve = finish; });
+  const f = discoveryFixture(() => pending);
+  const request = f.discover("example-id");
+  f.state.connections[0].models[0].enabled = false;
+  f.state.connections[0].label = "New settings";
+  const before = JSON.stringify(f.state);
+  resolve({ ok: true, json: async () => ({ data: [{ id: "example" }] }) });
+  await assert.rejects(request);
+  assert.equal(f.io.updates.length, 0);
+  assert.equal(JSON.stringify(f.state), before);
+});
+
+test("conditional provider updates reject a stale settings snapshot before writing", () => {
+  const f = fixture();
+  assert.throws(() => f.providers.update("example-id", { status: "offline" }, "{}"), /Connection changed during validation/);
+  assert.equal(f.io.writes, 0);
+});
+
+test("unchanged synthetic discovery only queries models, without conversation data", async () => {
+  const f = discoveryFixture();
+  const before = JSON.stringify(f.state.routes);
+  await f.discover("example-id");
+  assert.equal(f.io.secretReads, 1);
+  assert.equal(f.io.fetches.length, 1);
+  assert.equal(f.io.fetches[0].url, "https://changed.invalid/v1/models");
+  assert.equal(f.io.fetches[0].options.method ?? "GET", "GET");
+  assert.equal(f.io.fetches[0].options.redirect, "error");
+  assert.equal(Object.hasOwn(f.io.fetches[0].options, "body"), false);
+  assert.equal(f.io.updates.length, 1);
+  assert.equal(f.state.connections[0].status, "ready");
+  assert.equal(JSON.stringify(f.state.routes), before);
+});
+
+test("even empty query and fragment delimiters are not valid provider endpoints", () => {
+  const f = fixture();
+  for (const endpoint of ["https://example.invalid/v1?", "https://example.invalid/v1#"])
+    assert.throws(() => f.providers.endpoint(endpoint), /query, or a fragment/);
+  assert.equal(f.providers.endpoint("https://example.invalid/v1%3F%23"), "https://example.invalid/v1%3F%23");
+});
+
+test("a removed connection and its historical route remain untouched after a delayed mock discovery", async () => {
+  let resolve;
+  const pending = new Promise((finish) => { resolve = finish; });
+  const f = discoveryFixture(() => pending);
+  const request = f.discover("example-id");
+  f.state.connections = [];
+  const before = JSON.stringify(f.state);
+  resolve({ ok: true, json: async () => ({ data: [{ id: "example" }] }) });
+  await assert.rejects(request, /Connection changed during validation/);
+  assert.equal(f.io.updates.length, 0);
+  assert.equal(JSON.stringify(f.state), before);
+});
+
+test("failed mock settings discovery stores only a bounded generic error", async () => {
+  for (const failure of [Error("Model synthetic-sensitive-text"), null]) {
+    const f = discoveryFixture(() => Promise.reject(failure));
+    await assert.rejects(f.discover("example-id"), /Unable to reach the provider/);
+    assert.equal(f.io.updates.length, 1);
+    assert.equal(f.state.connections[0].lastError, "Connection validation failed.");
+    assert.equal(f.state.connections[0].status, "offline");
+  }
+});
